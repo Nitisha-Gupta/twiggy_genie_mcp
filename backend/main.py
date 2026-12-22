@@ -12,6 +12,9 @@ app = FastAPI(title="Twiggy Commerce API")
 from commerce import router as commerce_router
 app.include_router(commerce_router)
 
+from mcp_server import router as mcp_router
+app.include_router(mcp_router)
+
 class SignupRequest(BaseModel):
     name: str
     email: str
