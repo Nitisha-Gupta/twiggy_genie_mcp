@@ -9,6 +9,8 @@ from db import get_cursor
 
 app = FastAPI(title="Twiggy Commerce API")
 
+from commerce import router as commerce_router
+app.include_router(commerce_router)
 
 class SignupRequest(BaseModel):
     name: str
