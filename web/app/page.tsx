@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
 
 type Restaurant = {
   id: string;
@@ -23,217 +24,845 @@ type Dish = {
   spice_level: number;
 };
 
+type CartItem = {
+  dish_id?: string;
+  id?: string;
+  name?: string;
+  quantity?: number;
+  price?: number;
+  line_total?: number;
+};
+
+type CartData = {
+  items?: CartItem[];
+  total_amount?: number;
+  confirmation_id?: string;
+  restaurant_name?: string;
+  restaurant_id?: string;
+  expires_at?: string;
+  [key: string]: unknown;
+};
+
+type OrderData = {
+  order?: {
+    id?: string | number;
+    status?: string;
+    total_amount?: number;
+    confirmation_id?: string;
+    restaurant_name?: string;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+};
+
+type ToolLog = {
+  tool: string;
+  ok: boolean;
+  summary: string;
+  at: string;
+};
+
+const ORDER_STEPS = [
+  "PLACED",
+  "ACCEPTED",
+  "PREPARING",
+  "OUT_FOR_DELIVERY",
+  "DELIVERED",
+];
+
+function dietBadge(vegType: string) {
+  const v = vegType.toLowerCase();
+  if (v.includes("jain")) {
+    return {
+      dot: "bg-amber-300 shadow-[0_0_8px_rgba(252,211,77,0.8)]",
+      pill: "border-amber-300/30 bg-amber-300/10 text-amber-100",
+    };
+  }
+  if (v.includes("egg")) {
+    return {
+      dot: "bg-yellow-300 shadow-[0_0_8px_rgba(253,224,71,0.8)]",
+      pill: "border-yellow-300/30 bg-yellow-300/10 text-yellow-100",
+    };
+  }
+  if (v.includes("non")) {
+    return {
+      dot: "bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.8)]",
+      pill: "border-rose-400/30 bg-rose-400/10 text-rose-100",
+    };
+  }
+  return {
+    dot: "bg-emerald-300 shadow-[0_0_8px_rgba(110,231,183,0.8)]",
+    pill: "border-emerald-300/30 bg-emerald-300/10 text-emerald-100",
+  };
+}
+
+function getInitials(name: string) {
+  return name
+    .split(" ")
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase() || "")
+    .join("");
+}
+
 export default function HomePage() {
   const [token, setToken] = useState("");
   const [city, setCity] = useState("Bengaluru");
   const [diet, setDiet] = useState("veg");
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
   const [dishes, setDishes] = useState<Dish[]>([]);
-  const [selectedRestaurant, setSelectedRestaurant] = useState<string | null>(null);
-  const [cartSummary, setCartSummary] = useState<string>("");
-  const [confirmationId, setConfirmationId] = useState<string>("");
-  const [orderOutput, setOrderOutput] = useState<string>("");
-  const [statusMsg, setStatusMsg] = useState<string>("");
+  const [selectedRestaurant, setSelectedRestaurant] =
+    useState<Restaurant | null>(null);
+  const [cartData, setCartData] = useState<CartData | null>(null);
+  const [confirmationId, setConfirmationId] = useState("");
+  const [orderData, setOrderData] = useState<OrderData | null>(null);
+  const [statusMsg, setStatusMsg] = useState("");
+  const [statusTone, setStatusTone] = useState<"neutral" | "ok" | "error">(
+    "neutral"
+  );
+  const [loading, setLoading] = useState<string | null>(null);
+  const [showCartJson, setShowCartJson] = useState(false);
+  const [showOrderJson, setShowOrderJson] = useState(false);
+  const [showTokenInput, setShowTokenInput] = useState(false);
+  const [allergensInput, setAllergensInput] = useState("peanut");
+  const [budget, setBudget] = useState(500);
+  const [logs, setLogs] = useState<ToolLog[]>([]);
+
+  const allergensList = allergensInput
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  function setStatus(
+    msg: string,
+    tone: "neutral" | "ok" | "error" = "neutral"
+  ) {
+    setStatusMsg(msg);
+    setStatusTone(tone);
+  }
+
+  function pushLog(tool: string, ok: boolean, summary: string) {
+    const at = new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    setLogs((prev) => [{ tool, ok, summary, at }, ...prev].slice(0, 6));
+  }
 
   async function createEvalToken() {
-    setStatusMsg("Requesting token...");
-    const res = await fetch(`${API_BASE}/api/eval/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        diet,
-        allergens: ["peanut"],
-        city,
-        budget: 500,
-      }),
-    });
-    const data = await res.json();
-    setToken(data.token || "");
-    setStatusMsg(data.token ? "Eval token ready." : "Failed to get token.");
+    setLoading("token");
+    setStatus("Creating session token...");
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+
+    try {
+      const res = await fetch(`${API_BASE}/api/eval/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          diet,
+          allergens: allergensList,
+          city,
+          budget: Number(budget) || 500,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.token) {
+        setStatus("Failed to get eval token.", "error");
+        pushLog("POST /api/eval/token", false, `HTTP ${res.status}`);
+        return;
+      }
+      setToken(data.token);
+      setStatus(`Session ready · ${diet} in ${city}`, "ok");
+      pushLog(
+        "POST /api/eval/token",
+        true,
+        `${diet} · ${city} · ₹${budget || 500} cap`
+      );
+    } catch (err) {
+      const msg =
+        err instanceof DOMException && err.name === "AbortError"
+          ? "Token request timed out (10s). Check backend / Neon DB."
+          : err instanceof Error
+            ? err.message
+            : "Network error.";
+      setStatus(msg, "error");
+      pushLog("POST /api/eval/token", false, msg);
+    } finally {
+      clearTimeout(timeout);
+      setLoading(null);
+    }
   }
 
   async function callMcp(name: string, args: Record<string, unknown> = {}) {
-  const res = await fetch(`${API_BASE}/mcp`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: Date.now(),
-      method: "tools/call",
-      params: { name, arguments: args },
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} on ${name}`);
+    const res = await fetch(`${API_BASE}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: Date.now(),
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} on ${name}`);
+    }
+    const json = await res.json();
+    if (json.error) {
+      throw new Error(json.error.message || `RPC error on ${name}`);
+    }
+    const text = json?.result?.content?.[0]?.text || "{}";
+    const parsed = JSON.parse(text);
+    if (json?.result?.isError || parsed?.error || parsed?.blocked) {
+      throw new Error(
+        parsed?.message || parsed?.error || `Tool error on ${name}`
+      );
+    }
+    return parsed;
   }
-  const json = await res.json();
-  if (json.error) {
-    throw new Error(json.error.message || `RPC error on ${name}`);
-  }
-  const text = json?.result?.content?.[0]?.text || "{}";
-  const parsed = JSON.parse(text);
-  if (json?.result?.isError || parsed?.error || parsed?.blocked) {
-    throw new Error(parsed?.message || parsed?.error || `Tool error on ${name}`);
-  }
-  return parsed;
-}
 
   async function handleSearch() {
-    if (!token) return setStatusMsg("Get or paste a token first.");
-    const data = await callMcp("search_restaurants", { city, open_only: true });
-    setRestaurants(data.restaurants || []);
-    setDishes([]);
-    setSelectedRestaurant(null);
+    if (!token) {
+      setStatus("Click New Eval Token first.", "error");
+      return;
+    }
+    setLoading("search");
+    setStatus(`Finding open restaurants in ${city}...`);
+    try {
+      const data = await callMcp("search_restaurants", {
+        city,
+        open_only: true,
+      });
+      const list = data.restaurants || [];
+      setRestaurants(list);
+      setDishes([]);
+      setSelectedRestaurant(null);
+      setStatus(`Found ${list.length} open spots in ${city}`, "ok");
+      pushLog("search_restaurants", true, `${list.length} results`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Search failed.";
+      setStatus(msg, "error");
+      pushLog("search_restaurants", false, msg);
+    } finally {
+      setLoading(null);
+    }
   }
 
-  async function handleMenu(restaurantId: string) {
-    setSelectedRestaurant(restaurantId);
-    const data = await callMcp("get_menu", { restaurant_id: restaurantId });
-    setDishes(data.dishes || []);
+  async function handleMenu(restaurant: Restaurant) {
+    setLoading(`menu:${restaurant.id}`);
+    setSelectedRestaurant(restaurant);
+    setStatus(`Opening ${restaurant.name}...`);
+    try {
+      const data = await callMcp("get_menu", { restaurant_id: restaurant.id });
+      const list = data.dishes || [];
+      setDishes(list);
+      setStatus(`${list.length} dishes loaded from ${restaurant.name}`, "ok");
+      pushLog("get_menu", true, `${restaurant.id} · ${list.length} dishes`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load menu.";
+      setStatus(msg, "error");
+      pushLog("get_menu", false, msg);
+    } finally {
+      setLoading(null);
+    }
   }
 
-  async function handleAdd(dishId: string) {
-  try {
-    setStatusMsg(`Adding ${dishId}...`);
-    const data = await callMcp("add_to_cart", { dish_id: dishId, quantity: 1 });
-    setCartSummary(JSON.stringify(data, null, 2));
-    setStatusMsg(`Added ${dishId} (total ₹${data.total_amount ?? 0}).`);
-  } catch (err) {
-    setStatusMsg(err instanceof Error ? err.message : "Failed to add item.");
+  async function handleAdd(dish: Dish) {
+    setLoading(`add:${dish.id}`);
+    setStatus(`Adding ${dish.name}...`);
+    try {
+      const data = (await callMcp("add_to_cart", {
+        dish_id: dish.id,
+        quantity: 1,
+      })) as CartData;
+      setCartData(data);
+      setConfirmationId("");
+      setStatus(`Added ${dish.name} · ₹${data.total_amount ?? 0}`, "ok");
+      pushLog("add_to_cart", true, `${dish.id} · ₹${data.total_amount ?? 0}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to add item.";
+      setStatus(msg, "error");
+      pushLog("add_to_cart", false, msg);
+    } finally {
+      setLoading(null);
+    }
   }
-}
 
-async function handlePreview() {
-  try {
-    setStatusMsg("Previewing order...");
-    const data = await callMcp("preview_order", {});
-    setConfirmationId(data.confirmation_id || "");
-    setCartSummary(JSON.stringify(data, null, 2));
-    setStatusMsg(`Preview ready: ${data.confirmation_id}`);
-  } catch (err) {
-    setStatusMsg(err instanceof Error ? err.message : "Preview failed.");
+  async function handlePreview() {
+    if (!token) {
+      setStatus("Click New Eval Token first.", "error");
+      return;
+    }
+    setLoading("preview");
+    setStatus("Checking cart & guardrails...");
+    try {
+      const data = (await callMcp("preview_order", {})) as CartData;
+      setCartData(data);
+      setConfirmationId(data.confirmation_id || "");
+      setStatus(`Ready to place · confirmation issued`, "ok");
+      pushLog("preview_order", true, `id ${data.confirmation_id ?? "none"}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Preview failed.";
+      setStatus(msg, "error");
+      pushLog("preview_order", false, msg);
+    } finally {
+      setLoading(null);
+    }
   }
-}
 
-async function handlePlaceOrder() {
-  if (!confirmationId) return setStatusMsg("Preview order first.");
-  try {
-    setStatusMsg("Placing order...");
-    const data = await callMcp("place_order", { confirmation_id: confirmationId });
-    setOrderOutput(JSON.stringify(data, null, 2));
-    setConfirmationId("");
-    setStatusMsg(`Order #${data.order?.id ?? ""} placed.`);
-  } catch (err) {
-    setStatusMsg(err instanceof Error ? err.message : "Order failed.");
+  async function handlePlaceOrder() {
+    if (!confirmationId) {
+      setStatus("Preview order first to confirm.", "error");
+      return;
+    }
+    setLoading("place");
+    setStatus("Placing your order...");
+    try {
+      const data = (await callMcp("place_order", {
+        confirmation_id: confirmationId,
+      })) as OrderData;
+      setOrderData(data);
+      setConfirmationId("");
+      setStatus(`Order #${data.order?.id ?? ""} confirmed!`, "ok");
+      pushLog("place_order", true, `order #${data.order?.id ?? "?"}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Order failed.";
+      setStatus(msg, "error");
+      pushLog("place_order", false, msg);
+    } finally {
+      setLoading(null);
+    }
   }
-}
+
+  const orderStatus = (orderData?.order?.status || "PLACED").toUpperCase();
+  const activeStepIndex = Math.max(0, ORDER_STEPS.indexOf(orderStatus));
+  const cartItems = Array.isArray(cartData?.items) ? cartData.items : [];
+  const activeDiet = dietBadge(diet);
+
+  const glassCard =
+    "rounded-[28px] border border-white/20 bg-white/[0.08] shadow-[0_20px_50px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.28)] backdrop-blur-2xl";
+  const glassSubCard =
+    "rounded-[22px] border border-white/15 bg-white/[0.06] shadow-[0_10px_30px_rgba(0,0,0,0.28),inset_0_1px_0_rgba(255,255,255,0.2)] backdrop-blur-xl";
 
   return (
-    <main className="mx-auto max-w-5xl space-y-6 p-6 font-sans">
-      <h1 className="text-2xl font-bold">Twiggy Genie Console</h1>
+    <div className="relative min-h-screen overflow-x-hidden bg-[#070b14] text-white selection:bg-cyan-300/30">
+      {/* Spatial Ambient Canvas */}
+      <div className="pointer-events-none fixed inset-0 -z-10 overflow-hidden">
+        <div className="absolute -top-32 -left-24 h-[520px] w-[520px] rounded-full bg-gradient-to-br from-cyan-400/30 via-blue-500/20 to-transparent blur-[110px]" />
+        <div className="absolute top-1/4 -right-32 h-[540px] w-[540px] rounded-full bg-gradient-to-bl from-fuchsia-400/25 via-indigo-500/20 to-transparent blur-[120px]" />
+        <div className="absolute -bottom-36 left-1/3 h-[480px] w-[620px] rounded-full bg-gradient-to-t from-amber-400/20 via-orange-500/15 to-transparent blur-[120px]" />
+        <div className="absolute inset-0 bg-[radial-gradient(rgba(255,255,255,0.06)_1px,transparent_1px)] [background-size:28px_28px] opacity-30" />
+      </div>
 
-      <section className="grid gap-3 rounded border p-4 md:grid-cols-4">
-        <input
-          className="rounded border px-3 py-2 text-sm md:col-span-2"
-          placeholder="Bearer token"
-          value={token}
-          onChange={(e) => setToken(e.target.value)}
-        />
-        <input
-          className="rounded border px-3 py-2 text-sm"
-          value={city}
-          onChange={(e) => setCity(e.target.value)}
-          placeholder="City"
-        />
-        <select
-  className="rounded border border-neutral-700 bg-neutral-900 px-3 py-2 text-sm text-neutral-100 focus:border-neutral-400 focus:outline-none"
-  value={diet}
-  onChange={(e) => setDiet(e.target.value)}
->
-  <option className="bg-neutral-900 text-neutral-100" value="veg">veg</option>
-  <option className="bg-neutral-900 text-neutral-100" value="jain">jain</option>
-  <option className="bg-neutral-900 text-neutral-100" value="eggetarian">eggetarian</option>
-  <option className="bg-neutral-900 text-neutral-100" value="nonveg">nonveg</option>
-</select>
-        <div className="flex gap-2 md:col-span-4">
-          <button onClick={createEvalToken} className="rounded bg-black px-4 py-2 text-sm text-white">
-            New Eval Token
-          </button>
-          <button onClick={handleSearch} className="rounded border px-4 py-2 text-sm">
-            Search Restaurants
-          </button>
-          <button onClick={handlePreview} className="rounded border px-4 py-2 text-sm">
-            Preview Order
-          </button>
-          <button onClick={handlePlaceOrder} className="rounded bg-emerald-700 px-4 py-2 text-sm text-white">
-            Place Order
-          </button>
-        </div>
-        {statusMsg && <p className="text-sm text-neutral-600 md:col-span-4">{statusMsg}</p>}
-      </section>
-
-      <section className="grid gap-6 md:grid-cols-2">
-        <div className="space-y-2">
-          <h2 className="font-semibold">Restaurants ({restaurants.length})</h2>
-          {restaurants.map((r) => (
-            <div key={r.id} className="rounded border p-3 text-sm">
-              <div className="flex items-center justify-between">
-                <span className="font-medium">
-                  {r.name} ({r.id})
-                </span>
-                <button
-                  onClick={() => handleMenu(r.id)}
-                  className="rounded border px-2 py-1 text-xs"
-                >
-                  Menu
-                </button>
-              </div>
-              <p className="text-xs text-neutral-500">
-                {r.cuisine} · {r.rating}★ · ETA ~{r.estimated_eta_min ?? "?"}m
-              </p>
-              <p className="mt-1 text-xs text-neutral-700">{r.description}</p>
+      {/* Floating Spatial Navigation Pill */}
+      <div className="sticky top-4 z-30 mx-auto max-w-7xl px-4 sm:px-6">
+        <header className="flex flex-wrap items-center justify-between gap-4 rounded-full border border-white/20 bg-white/[0.09] px-5 py-3 shadow-[0_16px_40px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.32)] backdrop-blur-2xl">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-full border border-white/40 bg-gradient-to-br from-white/35 via-cyan-200/25 to-orange-300/30 text-base font-black text-white shadow-[0_6px_20px_rgba(255,255,255,0.18),inset_0_1px_1px_rgba(255,255,255,0.6)]">
+              T
             </div>
-          ))}
-        </div>
+            <div>
+              <h1 className="text-sm font-semibold tracking-tight text-white">
+                Twiggy <span className="text-cyan-200">Genie</span>
+              </h1>
+            </div>
+          </div>
 
-        <div className="space-y-2">
-          <h2 className="font-semibold">
-            Menu {selectedRestaurant ? `(${selectedRestaurant})` : ""}
-          </h2>
-          {dishes.map((d) => (
-            <div key={d.id} className="flex items-center justify-between rounded border p-3 text-sm">
-              <div>
-                <p className="font-medium">{d.name}</p>
-                <p className="text-xs text-neutral-500">
-                  ₹{d.price} · {d.veg_type} · spice {d.spice_level}
-                </p>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="flex items-center gap-1.5 rounded-full border border-white/20 bg-white/[0.07] px-3 py-1.5 text-white/85 backdrop-blur-md">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  token
+                    ? "bg-emerald-300 shadow-[0_0_10px_#6ee7b7]"
+                    : "bg-white/40"
+                }`}
+              />
+              {token ? "Live Token" : "Disconnected"}
+            </span>
+            <span className="rounded-full border border-white/20 bg-white/[0.07] px-3 py-1.5 text-white/85 backdrop-blur-md">
+              {city}
+            </span>
+            <span
+              className={`flex items-center gap-1.5 rounded-full border px-3 py-1.5 font-medium capitalize backdrop-blur-md ${activeDiet.pill}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${activeDiet.dot}`} />
+              {diet}
+            </span>
+            {(allergensList.length > 0 || budget > 0) && (
+              <span className="hidden rounded-full border border-white/15 bg-white/[0.05] px-3 py-1.5 text-white/65 sm:inline">
+                {[
+                  ...allergensList.map((a) => `No ${a}s`),
+                  budget > 0 ? `₹${budget}` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+            )}
+          </div>
+        </header>
+      </div>
+
+      <main className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6">
+        {/* Liquid Glass Command Dock */}
+        <section className={`${glassCard} p-5 sm:p-6`}>
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2.5 rounded-2xl border border-white/20 bg-black/20 px-3.5 py-2.5 shadow-[inset_0_1px_1px_rgba(255,255,255,0.12)]">
+                <span className="text-[10px] font-semibold uppercase tracking-widest text-white/50">
+                  City
+                </span>
+                <input
+                  className="w-28 bg-transparent text-sm font-medium text-white outline-none placeholder:text-white/35"
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  placeholder="City"
+                />
               </div>
+
+              <div className="flex items-center gap-2.5 rounded-2xl border border-white/20 bg-black/20 px-3.5 py-2.5 shadow-[inset_0_1px_1px_rgba(255,255,255,0.12)]">
+                <span className="text-[10px] font-semibold uppercase tracking-widest text-white/50">
+                  Diet
+                </span>
+                <select
+                  className="bg-transparent text-sm font-medium text-white outline-none"
+                  value={diet}
+                  onChange={(e) => setDiet(e.target.value)}
+                >
+                  <option className="bg-slate-900 text-white" value="veg">
+                    Veg
+                  </option>
+                  <option className="bg-slate-900 text-white" value="jain">
+                    Jain
+                  </option>
+                  <option
+                    className="bg-slate-900 text-white"
+                    value="eggetarian"
+                  >
+                    Eggetarian
+                  </option>
+                  <option className="bg-slate-900 text-white" value="nonveg">
+                    Non-veg
+                  </option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2.5 rounded-2xl border border-white/20 bg-black/20 px-3.5 py-2.5 shadow-[inset_0_1px_1px_rgba(255,255,255,0.12)]">
+                <span className="text-[10px] font-semibold uppercase tracking-widest text-white/50">
+                  Allergens
+                </span>
+                <input
+                  className="w-28 bg-transparent text-sm font-medium text-white outline-none placeholder:text-white/35"
+                  value={allergensInput}
+                  onChange={(e) => setAllergensInput(e.target.value)}
+                  placeholder="e.g. peanut"
+                />
+              </div>
+
+              <div className="flex items-center gap-2.5 rounded-2xl border border-white/20 bg-black/20 px-3.5 py-2.5 shadow-[inset_0_1px_1px_rgba(255,255,255,0.12)]">
+                <span className="text-[10px] font-semibold uppercase tracking-widest text-white/50">
+                  Budget
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  className="w-20 bg-transparent text-sm font-medium text-white outline-none placeholder:text-white/35"
+                  value={budget}
+                  onChange={(e) => setBudget(Number(e.target.value))}
+                />
+              </div>
+
               <button
-                onClick={() => handleAdd(d.id)}
-                className="rounded border px-2 py-1 text-xs"
+                onClick={() => setShowTokenInput((v) => !v)}
+                className="rounded-2xl border border-white/20 bg-white/[0.06] px-3.5 py-2.5 text-xs font-medium text-white/80 transition hover:bg-white/[0.14] hover:text-white"
               >
-                Add
+                {showTokenInput ? "Hide token" : "Paste token"}
               </button>
             </div>
-          ))}
-        </div>
-      </section>
 
-      <section className="grid gap-4 md:grid-cols-2">
-        <div>
-          <h2 className="mb-1 text-sm font-semibold">Cart / Preview</h2>
-          <pre className="overflow-auto rounded border border-neutral-700 bg-neutral-900 p-3 text-xs text-neutral-100">{cartSummary || "No cart output yet."}
-          </pre>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                onClick={createEvalToken}
+                disabled={loading === "token"}
+                className="rounded-2xl border border-white/40 bg-white/90 px-5 py-2.5 text-sm font-semibold text-slate-950 shadow-[0_8px_24px_rgba(255,255,255,0.2)] transition hover:scale-[1.02] hover:bg-white disabled:opacity-50"
+              >
+                {loading === "token" ? "Generating..." : "New Eval Token"}
+              </button>
+              <button
+                onClick={handleSearch}
+                disabled={loading === "search"}
+                className="rounded-2xl border border-cyan-200/40 bg-gradient-to-r from-cyan-300/80 via-sky-300/80 to-indigo-300/80 px-5 py-2.5 text-sm font-semibold text-slate-950 shadow-[0_10px_30px_rgba(103,232,249,0.28),inset_0_1px_0_rgba(255,255,255,0.7)] transition hover:scale-[1.02] hover:brightness-110 disabled:opacity-50"
+              >
+                {loading === "search" ? "Searching..." : "Explore Restaurants"}
+              </button>
+            </div>
+          </div>
+
+          {showTokenInput && (
+            <input
+              className="mt-4 w-full rounded-2xl border border-white/20 bg-black/25 px-4 py-3 font-mono text-xs text-white/90 placeholder:text-white/35 focus:border-cyan-300/60 focus:outline-none"
+              placeholder="Paste bearer token here..."
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+            />
+          )}
+
+          {statusMsg && (
+            <div className="mt-4 flex items-center">
+              <span
+                className={`inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-medium backdrop-blur-md ${
+                  statusTone === "ok"
+                    ? "border-emerald-300/35 bg-emerald-300/10 text-emerald-100"
+                    : statusTone === "error"
+                      ? "border-rose-300/35 bg-rose-300/10 text-rose-100"
+                      : "border-white/20 bg-white/10 text-white/80"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    statusTone === "ok"
+                      ? "bg-emerald-300"
+                      : statusTone === "error"
+                        ? "bg-rose-300"
+                        : "bg-white/60"
+                  }`}
+                />
+                {statusMsg}
+              </span>
+            </div>
+          )}
+        </section>
+
+        {/* Spatial 3-Column Floating Planes */}
+        <div className="grid gap-6 lg:grid-cols-12">
+          {/* Plane 1: Restaurants */}
+          <section className={`${glassCard} flex flex-col p-5 lg:col-span-4`}>
+            <div className="mb-4 flex items-center justify-between px-1">
+              <h2 className="text-sm font-semibold tracking-wide text-white/95">
+                Open Restaurants
+              </h2>
+              <span className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-white/75">
+                {restaurants.length}
+              </span>
+            </div>
+
+            {restaurants.length === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center rounded-[22px] border border-dashed border-white/20 bg-white/[0.03] px-6 py-12 text-center">
+                <p className="text-sm font-medium text-white/85">
+                  No restaurants loaded
+                </p>
+                <p className="mt-1.5 text-xs leading-relaxed text-white/50">
+                  Generate a token and tap{" "}
+                  <span className="text-cyan-200">Explore Restaurants</span>.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {restaurants.map((r) => {
+                  const isSelected = selectedRestaurant?.id === r.id;
+                  return (
+                    <button
+                      key={r.id}
+                      onClick={() => handleMenu(r)}
+                      className={`group w-full rounded-[22px] border p-4 text-left transition-all duration-300 ${
+                        isSelected
+                          ? "scale-[1.01] border-cyan-200/60 bg-cyan-200/[0.14] shadow-[0_14px_34px_rgba(103,232,249,0.2),inset_0_1px_0_rgba(255,255,255,0.45)]"
+                          : "border-white/15 bg-white/[0.05] hover:-translate-y-0.5 hover:border-white/30 hover:bg-white/[0.1]"
+                      }`}
+                    >
+                      <div className="flex items-start gap-3">
+                        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/25 bg-gradient-to-br from-white/25 to-white/5 text-xs font-bold text-white shadow-inner">
+                          {getInitials(r.name)}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="truncate text-sm font-semibold text-white">
+                              {r.name}
+                            </p>
+                            <span className="shrink-0 rounded-full border border-emerald-300/30 bg-emerald-300/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-100">
+                              {r.rating} ★
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-xs text-white/60">
+                            {r.cuisine} · {r.id}
+                          </p>
+                        </div>
+                      </div>
+                      <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-white/65">
+                        {r.description}
+                      </p>
+                      <div className="mt-3 flex items-center justify-between border-t border-white/10 pt-2.5 text-[11px]">
+                        <span className="text-white/55">
+                          ~{r.estimated_eta_min ?? "?"} min
+                        </span>
+                        <span className="font-semibold text-cyan-200 transition group-hover:translate-x-0.5">
+                          {loading === `menu:${r.id}`
+                            ? "Loading..."
+                            : "Open Menu →"}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Plane 2: Menu */}
+          <section className={`${glassCard} flex flex-col p-5 lg:col-span-4`}>
+            <div className="mb-4 flex items-center justify-between px-1">
+              <h2 className="truncate text-sm font-semibold tracking-wide text-white/95">
+                {selectedRestaurant ? selectedRestaurant.name : "Menu"}
+              </h2>
+              {dishes.length > 0 && (
+                <span className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-white/75">
+                  {dishes.length} items
+                </span>
+              )}
+            </div>
+
+            {dishes.length === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center rounded-[22px] border border-dashed border-white/20 bg-white/[0.03] px-6 py-12 text-center">
+                <p className="text-sm font-medium text-white/85">
+                  Select a restaurant
+                </p>
+                <p className="mt-1.5 text-xs leading-relaxed text-white/50">
+                  Its diet- and allergen-filtered menu will float in here.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {dishes.map((d) => {
+                  const badge = dietBadge(d.veg_type);
+                  return (
+                    <div
+                      key={d.id}
+                      className={`${glassSubCard} flex items-center justify-between gap-3 p-4 transition hover:-translate-y-0.5 hover:border-white/30 hover:bg-white/[0.1]`}
+                    >
+                      <div className="min-w-0 space-y-2">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${badge.dot}`}
+                          />
+                          <p className="truncate text-sm font-semibold text-white">
+                            {d.name}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <span className="text-sm font-bold text-white">
+                            ₹{d.price}
+                          </span>
+                          <span
+                            className={`rounded-full border px-2 py-0.5 capitalize ${badge.pill}`}
+                          >
+                            {d.veg_type}
+                          </span>
+                          <span className="text-white/60">
+                            {"🌶".repeat(Math.max(1, Math.min(3, d.spice_level)))}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => handleAdd(d)}
+                        disabled={loading === `add:${d.id}`}
+                        className="shrink-0 rounded-full border border-white/30 bg-white/15 px-3.5 py-2 text-xs font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.4)] transition hover:scale-105 hover:bg-white hover:text-slate-950 disabled:opacity-50"
+                      >
+                        {loading === `add:${d.id}` ? "..." : "+ Add"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Plane 3: Cart, Tracker & Trace */}
+          <aside className="space-y-5 lg:col-span-4">
+            {/* Cart Glass Card */}
+            <div className={`${glassCard} p-5`}>
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold tracking-wide text-white/95">
+                  Your Cart
+                </h2>
+                {cartData && (
+                  <button
+                    onClick={() => setShowCartJson((v) => !v)}
+                    className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[10px] font-medium text-white/75 transition hover:bg-white/20 hover:text-white"
+                  >
+                    {showCartJson ? "Hide JSON" : "JSON"}
+                  </button>
+                )}
+              </div>
+
+              {!cartData ? (
+                <p className="mt-3 text-xs text-white/50">
+                  Add dishes to preview totals and generate a confirmation ID.
+                </p>
+              ) : (
+                <div className="mt-4 space-y-3.5">
+                  {cartItems.length > 0 && (
+                    <ul className="divide-y divide-white/10 text-xs">
+                      {cartItems.map((item, idx) => (
+                        <li
+                          key={`${item.dish_id || item.id || idx}`}
+                          className="flex items-center justify-between py-2.5"
+                        >
+                          <span className="text-white/90">
+                            {item.name || item.dish_id || item.id}{" "}
+                            <span className="text-white/45">
+                              ×{item.quantity ?? 1}
+                            </span>
+                          </span>
+                          <span className="font-semibold text-white">
+                            ₹{item.line_total ?? item.price ?? 0}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  <div className="flex items-center justify-between border-t border-white/15 pt-3">
+                    <span className="text-xs text-white/60">Subtotal</span>
+                    <span className="text-xl font-bold tracking-tight text-white">
+                      ₹{cartData.total_amount ?? 0}
+                    </span>
+                  </div>
+
+                  {confirmationId && (
+                    <div className="rounded-2xl border border-emerald-300/35 bg-emerald-300/10 p-3 text-xs backdrop-blur-md">
+                      <p className="font-semibold text-emerald-100">
+                        Single-use confirmation ready
+                      </p>
+                      <p className="mt-1 break-all font-mono text-[11px] text-emerald-200/90">
+                        {confirmationId}
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2.5 pt-1">
+                    <button
+                      onClick={handlePreview}
+                      disabled={loading === "preview"}
+                      className="rounded-2xl border border-white/25 bg-white/10 px-3 py-2.5 text-xs font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.3)] transition hover:bg-white/20 disabled:opacity-50"
+                    >
+                      {loading === "preview" ? "Checking..." : "Preview Order"}
+                    </button>
+                    <button
+                      onClick={handlePlaceOrder}
+                      disabled={!confirmationId || loading === "place"}
+                      className="rounded-2xl border border-emerald-200/50 bg-gradient-to-r from-emerald-300 to-teal-300 px-3 py-2.5 text-xs font-semibold text-slate-950 shadow-[0_8px_24px_rgba(110,231,183,0.28),inset_0_1px_0_rgba(255,255,255,0.75)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      {loading === "place" ? "Placing..." : "Place Order"}
+                    </button>
+                  </div>
+
+                  {showCartJson && (
+                    <pre className="max-h-44 overflow-auto rounded-2xl border border-white/15 bg-black/35 p-3 text-[11px] text-white/80">
+                      {JSON.stringify(cartData, null, 2)}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Order Tracker Glass Card */}
+            <div className={`${glassCard} p-5`}>
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold tracking-wide text-white/95">
+                  Order Tracker
+                </h2>
+                {orderData && (
+                  <button
+                    onClick={() => setShowOrderJson((v) => !v)}
+                    className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[10px] font-medium text-white/75 transition hover:bg-white/20 hover:text-white"
+                  >
+                    {showOrderJson ? "Hide JSON" : "JSON"}
+                  </button>
+                )}
+              </div>
+
+              {!orderData ? (
+                <p className="mt-3 text-xs text-white/50">
+                  Live order progress appears here once confirmed.
+                </p>
+              ) : (
+                <div className="mt-4 space-y-4">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-mono font-semibold text-white">
+                      Order #{orderData.order?.id ?? "—"}
+                    </span>
+                    <span className="rounded-full border border-emerald-300/35 bg-emerald-300/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-100">
+                      {orderStatus.replaceAll("_", " ")}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {ORDER_STEPS.map((step, idx) => (
+                      <div key={step} className="space-y-1.5">
+                        <div
+                          className={`h-1.5 rounded-full transition-all duration-500 ${
+                            idx <= activeStepIndex
+                              ? "bg-gradient-to-r from-cyan-300 via-sky-300 to-emerald-300 shadow-[0_0_10px_rgba(110,231,183,0.6)]"
+                              : "bg-white/15"
+                          }`}
+                        />
+                        <p className="truncate text-[9px] font-medium text-white/55">
+                          {step.replaceAll("_", " ")}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {showOrderJson && (
+                    <pre className="max-h-44 overflow-auto rounded-2xl border border-white/15 bg-black/35 p-3 text-[11px] text-white/80">
+                      {JSON.stringify(orderData, null, 2)}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Live MCP Trace Glass Card */}
+            <div className={`${glassCard} p-5`}>
+              <h2 className="text-sm font-semibold tracking-wide text-white/95">
+                Recent MCP Calls
+              </h2>
+              {logs.length === 0 ? (
+                <p className="mt-2.5 text-xs text-white/50">
+                  Every tool call streams into this trace.
+                </p>
+              ) : (
+                <ul className="mt-3 space-y-2 text-[11px]">
+                  {logs.map((log, i) => (
+                    <li
+                      key={`${log.tool}-${i}`}
+                      className="flex items-center justify-between gap-2 rounded-2xl border border-white/12 bg-black/20 px-3 py-2 backdrop-blur-md"
+                    >
+                      <span className="flex min-w-0 items-center gap-2 truncate font-mono text-white/90">
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                            log.ok
+                              ? "bg-emerald-300 shadow-[0_0_6px_#6ee7b7]"
+                              : "bg-rose-400 shadow-[0_0_6px_#fb7185]"
+                          }`}
+                        />
+                        {log.tool}
+                      </span>
+                      <span className="shrink-0 text-white/50">
+                        {log.summary}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </aside>
         </div>
-        <div>
-          <h2 className="mb-1 text-sm font-semibold">Order Result</h2>
-          <pre className="overflow-auto rounded border border-neutral-700 bg-neutral-900 p-3 text-xs text-neutral-100">{orderOutput || "No order placed yet."}
-          </pre>
-        </div>
-      </section>
-    </main>
+      </main>
+    </div>
   );
 }
