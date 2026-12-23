@@ -225,3 +225,4 @@ __marimo__/
 
 data/*.zip
 .env
+*.local

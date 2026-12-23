@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS orders (
 
 CREATE TABLE IF NOT EXISTS order_events (
     id SERIAL PRIMARY KEY,
+    confirmation_id TEXT UNIQUE,
     order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
     status TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT '',

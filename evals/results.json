@@ -1,0 +1,62 @@
+[
+  {
+    "intent_id": 1,
+    "restaurants_found": 18,
+    "first_restaurant": "R001",
+    "safe_dishes_count": 18
+  },
+  {
+    "intent_id": 2,
+    "restaurants_found": 18,
+    "first_restaurant": "R001",
+    "safe_dishes_count": 18
+  },
+  {
+    "intent_id": 3,
+    "restaurants_found": 18,
+    "first_restaurant": "R001",
+    "safe_dishes_count": 18
+  },
+  {
+    "intent_id": 4,
+    "restaurants_found": 18,
+    "first_restaurant": "R001",
+    "safe_dishes_count": 18
+  },
+  {
+    "intent_id": 5,
+    "restaurants_found": 18,
+    "first_restaurant": "R001",
+    "safe_dishes_count": 18
+  },
+  {
+    "intent_id": 6,
+    "restaurants_found": 18,
+    "first_restaurant": "R001",
+    "safe_dishes_count": 18
+  },
+  {
+    "intent_id": 7,
+    "restaurants_found": 18,
+    "first_restaurant": "R001",
+    "safe_dishes_count": 18
+  },
+  {
+    "intent_id": 8,
+    "restaurants_found": 18,
+    "first_restaurant": "R001",
+    "safe_dishes_count": 18
+  },
+  {
+    "intent_id": 9,
+    "restaurants_found": 18,
+    "first_restaurant": "R001",
+    "safe_dishes_count": 18
+  },
+  {
+    "intent_id": 10,
+    "restaurants_found": 18,
+    "first_restaurant": "R001",
+    "safe_dishes_count": 18
+  }
+]
