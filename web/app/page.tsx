@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
@@ -62,6 +62,13 @@ type ToolLog = {
   at: string;
 };
 
+type ChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  tools: string[];
+};
+
 const ORDER_STEPS = [
   "PLACED",
   "ACCEPTED",
@@ -119,6 +126,12 @@ export default function HomePage() {
   const [statusTone, setStatusTone] = useState<"neutral" | "ok" | "error">(
     "neutral"
   );
+  const [promptInput, setPromptInput] = useState(
+    "Order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I'm vegetarian"
+  );
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const chatAbortRef = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
   const [showCartJson, setShowCartJson] = useState(false);
   const [showOrderJson, setShowOrderJson] = useState(false);
@@ -139,6 +152,156 @@ export default function HomePage() {
     setStatusMsg(msg);
     setStatusTone(tone);
   }
+
+  function stopStreaming() {
+  chatAbortRef.current?.abort();
+  chatAbortRef.current = null;
+  setIsStreaming(false);
+}
+
+async function handleClearCart() {
+  if (!token) return setStatus("Click New Eval Token first.", "error");
+  const res = await fetch(`${API_BASE}/api/cart`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    setStatus(`Clear failed (${res.status}): ${txt}`, "error");
+    return;
+  }
+  setCartData(null);
+  setConfirmationId("");
+  setOrderData(null);
+  setStatus("Cart cleared in DB.", "ok");
+  pushLog("DELETE /api/cart", true, "cleared");
+}
+
+async function handleStreamChat() {
+  if (!token) {
+    setStatus("Click New Eval Token first.", "error");
+    return;
+  }
+  const prompt = promptInput.trim();
+  if (!prompt || isStreaming) return;
+
+  const userMsgId = `u-${Date.now()}`;
+  const assistantMsgId = `a-${Date.now() + 1}`;
+  setChatMessages((prev) => [
+    ...prev,
+    { id: userMsgId, role: "user", text: prompt, tools: [] },
+    { id: assistantMsgId, role: "assistant", text: "", tools: [] },
+  ]);
+
+  const controller = new AbortController();
+  chatAbortRef.current = controller;
+  setIsStreaming(true);
+  setStatus("Streaming Genie response...");
+
+  try {
+    const res = await fetch(`${API_BASE}/api/chat`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        message: prompt,
+        city,
+        diet,
+        allergens: allergensList,
+        budget: Number(budget) || 500,
+      }),
+    });
+
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status} on /api/chat`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() || "";
+
+      for (const frame of frames) {
+        const line = frame
+          .split("\n")
+          .find((l) => l.startsWith("data: "));
+        if (!line) continue;
+
+        let evt: Record<string, unknown>;
+        try {
+          evt = JSON.parse(line.slice(6));
+        } catch {
+          continue;
+        }
+
+        const kind = String(evt.type || "");
+        if (kind === "status" && typeof evt.text === "string") {
+          setStatus(evt.text);
+        } else if (kind === "tool_call" && typeof evt.tool === "string") {
+          const toolName = evt.tool;
+          setChatMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantMsgId
+                ? { ...m, tools: [...m.tools, `→ ${toolName}`] }
+                : m
+            )
+          );
+        } else if (kind === "tool_result" && typeof evt.tool === "string") {
+          const toolName = evt.tool;
+          const summary = String(evt.summary || "ok");
+          pushLog(toolName, true, summary);
+          setChatMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantMsgId
+                ? { ...m, tools: [...m.tools, `✓ ${toolName} (${summary})`] }
+                : m
+            )
+          );
+        } else if (kind === "cart_update" && evt.data && typeof evt.data === "object") {
+          const preview = evt.data as CartData;
+          setCartData(preview);
+          setConfirmationId(String(preview.confirmation_id || ""));
+        } else if (kind === "token" && typeof evt.text === "string") {
+          const chunk = evt.text;
+          setChatMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantMsgId ? { ...m, text: m.text + chunk } : m
+            )
+          );
+        } else if (kind === "done") {
+          setStatus("Preview ready · review cart & click Place Order.", "ok");
+        }
+      }
+    }
+  } catch (err) {
+    const msg =
+      err instanceof DOMException && err.name === "AbortError"
+        ? "Stream stopped."
+        : err instanceof Error
+          ? err.message
+          : "Stream failed.";
+    setStatus(msg, "error");
+    setChatMessages((prev) =>
+      prev.map((m) =>
+        m.id === assistantMsgId
+          ? { ...m, text: m.text || msg }
+          : m
+      )
+    );
+  } finally {
+    chatAbortRef.current = null;
+    setIsStreaming(false);
+  }
+}
 
   function pushLog(tool: string, ok: boolean, summary: string) {
     const at = new Date().toLocaleTimeString([], {
@@ -537,6 +700,90 @@ export default function HomePage() {
           )}
         </section>
 
+        <section className={`${glassCard} p-5 sm:p-6`}>
+  <div className="flex flex-wrap items-center justify-between gap-2">
+    <div>
+      <h2 className="text-sm font-semibold tracking-wide text-white/95">
+        Genie Streaming Chat
+      </h2>
+      <p className="text-xs text-white/55">
+        Streams tool calls &amp; stops at preview — never auto-places orders.
+      </p>
+    </div>
+    <button
+      type="button"
+      onClick={() =>
+        setPromptInput(
+          "Order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I'm vegetarian"
+        )
+      }
+      className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] text-cyan-200 transition hover:bg-white/[0.12]"
+    >
+      Fill rubric prompt
+    </button>
+  </div>
+
+  <div className="mt-3 flex gap-2.5">
+    <input
+      className="flex-1 rounded-2xl border border-white/20 bg-black/25 px-4 py-2.5 text-sm text-white placeholder:text-white/35 focus:border-cyan-300/60 focus:outline-none"
+      value={promptInput}
+      onChange={(e) => setPromptInput(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") handleStreamChat();
+      }}
+      placeholder="Ask Genie what to order..."
+    />
+    {isStreaming ? (
+      <button
+        type="button"
+        onClick={stopStreaming}
+        className="rounded-2xl border border-rose-300/40 bg-rose-400/20 px-4 py-2.5 text-sm font-semibold text-rose-100 transition hover:bg-rose-400/30"
+      >
+        Stop
+      </button>
+    ) : (
+      <button
+        type="button"
+        onClick={handleStreamChat}
+        className="rounded-2xl border border-cyan-200/40 bg-gradient-to-r from-cyan-300/80 via-sky-300/80 to-indigo-300/80 px-5 py-2.5 text-sm font-semibold text-slate-950 transition hover:brightness-110"
+      >
+        Send
+      </button>
+    )}
+  </div>
+
+  {chatMessages.length > 0 && (
+    <div className="mt-4 max-h-64 space-y-2.5 overflow-y-auto pr-1">
+      {chatMessages.map((m) => (
+        <div
+          key={m.id}
+          className={`rounded-2xl border px-4 py-3 text-xs ${
+            m.role === "user"
+              ? "ml-auto max-w-2xl border-cyan-200/30 bg-cyan-300/10 text-white"
+              : "border-white/15 bg-black/25 text-white/90"
+          }`}
+        >
+          <p className="whitespace-pre-wrap leading-relaxed">
+            {m.text || (isStreaming ? "Thinking..." : "")}
+          </p>
+          {m.tools.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {m.tools.map((t, i) => (
+                <span
+                  key={`${m.id}-t-${i}`}
+                  className="rounded-full border border-white/15 bg-white/[0.06] px-2.5 py-0.5 font-mono text-[10px] text-cyan-100"
+                >
+                  {t}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  )}
+</section>
+
         {/* Spatial 3-Column Floating Planes */}
         <div className="grid gap-6 lg:grid-cols-12">
           {/* Plane 1: Restaurants */}
@@ -688,6 +935,26 @@ export default function HomePage() {
                 <h2 className="text-sm font-semibold tracking-wide text-white/95">
                   Your Cart
                 </h2>
+                <div className="flex items-center gap-1.5">
+  {cartData && (
+    <>
+      <button
+        type="button"
+        onClick={handleClearCart}
+        className="rounded-full border border-rose-300/30 bg-rose-300/10 px-2.5 py-0.5 text-[10px] font-medium text-rose-100 transition hover:bg-rose-300/20"
+      >
+        Clear
+      </button>
+      <button
+        type="button"
+        onClick={() => setShowCartJson((v) => !v)}
+        className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[10px] font-medium text-white/75 transition hover:bg-white/20 hover:text-white"
+      >
+        {showCartJson ? "Hide JSON" : "JSON"}
+      </button>
+    </>
+  )}
+</div>
                 {cartData && (
                   <button
                     onClick={() => setShowCartJson((v) => !v)}
