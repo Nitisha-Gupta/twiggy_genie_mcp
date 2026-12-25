@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
@@ -140,6 +140,26 @@ export default function HomePage() {
   const [budget, setBudget] = useState(500);
   const [logs, setLogs] = useState<ToolLog[]>([]);
 
+  // Added M1 Auth & Profile state without altering existing state above
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [authName, setAuthName] = useState("");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authAddress, setAuthAddress] = useState("MG Road, Bengaluru");
+  const [authError, setAuthError] = useState("");
+  const [userProfile, setUserProfile] = useState<{
+    id?: string | number;
+    name?: string;
+    email?: string;
+    address?: string;
+    city?: string;
+    diet?: string;
+    allergens?: string[] | string;
+    default_budget?: number;
+  } | null>(null);
+
   const allergensList = allergensInput
     .split(",")
     .map((s) => s.trim().toLowerCase())
@@ -154,154 +174,368 @@ export default function HomePage() {
   }
 
   function stopStreaming() {
-  chatAbortRef.current?.abort();
-  chatAbortRef.current = null;
-  setIsStreaming(false);
-}
-
-async function handleClearCart() {
-  if (!token) return setStatus("Click New Eval Token first.", "error");
-  const res = await fetch(`${API_BASE}/api/cart`, {
-    method: "DELETE",
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!res.ok) {
-    const txt = await res.text();
-    setStatus(`Clear failed (${res.status}): ${txt}`, "error");
-    return;
-  }
-  setCartData(null);
-  setConfirmationId("");
-  setOrderData(null);
-  setStatus("Cart cleared in DB.", "ok");
-  pushLog("DELETE /api/cart", true, "cleared");
-}
-
-async function handleStreamChat() {
-  if (!token) {
-    setStatus("Click New Eval Token first.", "error");
-    return;
-  }
-  const prompt = promptInput.trim();
-  if (!prompt || isStreaming) return;
-
-  const userMsgId = `u-${Date.now()}`;
-  const assistantMsgId = `a-${Date.now() + 1}`;
-  setChatMessages((prev) => [
-    ...prev,
-    { id: userMsgId, role: "user", text: prompt, tools: [] },
-    { id: assistantMsgId, role: "assistant", text: "", tools: [] },
-  ]);
-
-  const controller = new AbortController();
-  chatAbortRef.current = controller;
-  setIsStreaming(true);
-  setStatus("Streaming Genie response...");
-
-  try {
-    const res = await fetch(`${API_BASE}/api/chat`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        message: prompt,
-        city,
-        diet,
-        allergens: allergensList,
-        budget: Number(budget) || 500,
-      }),
-    });
-
-    if (!res.ok || !res.body) {
-      throw new Error(`HTTP ${res.status} on /api/chat`);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const frames = buffer.split("\n\n");
-      buffer = frames.pop() || "";
-
-      for (const frame of frames) {
-        const line = frame
-          .split("\n")
-          .find((l) => l.startsWith("data: "));
-        if (!line) continue;
-
-        let evt: Record<string, unknown>;
-        try {
-          evt = JSON.parse(line.slice(6));
-        } catch {
-          continue;
-        }
-
-        const kind = String(evt.type || "");
-        if (kind === "status" && typeof evt.text === "string") {
-          setStatus(evt.text);
-        } else if (kind === "tool_call" && typeof evt.tool === "string") {
-          const toolName = evt.tool;
-          setChatMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId
-                ? { ...m, tools: [...m.tools, `→ ${toolName}`] }
-                : m
-            )
-          );
-        } else if (kind === "tool_result" && typeof evt.tool === "string") {
-          const toolName = evt.tool;
-          const summary = String(evt.summary || "ok");
-          pushLog(toolName, true, summary);
-          setChatMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId
-                ? { ...m, tools: [...m.tools, `✓ ${toolName} (${summary})`] }
-                : m
-            )
-          );
-        } else if (kind === "cart_update" && evt.data && typeof evt.data === "object") {
-          const preview = evt.data as CartData;
-          setCartData(preview);
-          setConfirmationId(String(preview.confirmation_id || ""));
-        } else if (kind === "token" && typeof evt.text === "string") {
-          const chunk = evt.text;
-          setChatMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId ? { ...m, text: m.text + chunk } : m
-            )
-          );
-        } else if (kind === "done") {
-          setStatus("Preview ready · review cart & click Place Order.", "ok");
-        }
-      }
-    }
-  } catch (err) {
-    const msg =
-      err instanceof DOMException && err.name === "AbortError"
-        ? "Stream stopped."
-        : err instanceof Error
-          ? err.message
-          : "Stream failed.";
-    setStatus(msg, "error");
-    setChatMessages((prev) =>
-      prev.map((m) =>
-        m.id === assistantMsgId
-          ? { ...m, text: m.text || msg }
-          : m
-      )
-    );
-  } finally {
+    chatAbortRef.current?.abort();
     chatAbortRef.current = null;
     setIsStreaming(false);
   }
-}
+
+  function deriveCityFromAddress(address: string, fallback: string) {
+    const addr = address.toLowerCase();
+    const knownCities: Record<string, string> = {
+      lucknow: "Lucknow",
+      gomtinagar: "Lucknow",
+      "gomti nagar": "Lucknow",
+      bengaluru: "Bengaluru",
+      bangalore: "Bengaluru",
+      mumbai: "Mumbai",
+      delhi: "Delhi",
+      hyderabad: "Hyderabad",
+      chennai: "Chennai",
+      pune: "Pune",
+      kolkata: "Kolkata",
+    };
+    for (const [key, value] of Object.entries(knownCities)) {
+      if (addr.includes(key)) return value;
+    }
+    return fallback;
+  }
+
+  function requireAuth(actionLabel = "continue") {
+    if (!token || !userProfile) {
+      setAuthMode("login");
+      setAuthError("");
+      setAuthModalOpen(true);
+      setStatus(`Please sign in or sign up to ${actionLabel}.`, "error");
+      return false;
+    }
+    return true;
+  }
+
+  // Added M1 Auth & Profile helpers
+  function applyProfileToUi(profile: {
+    name?: string;
+    email?: string;
+    address?: string;
+    city?: string;
+    diet?: string;
+    allergens?: string[] | string;
+    default_budget?: number;
+  }) {
+    setUserProfile(profile);
+    if (profile.city) setCity(profile.city);
+    if (typeof profile.address === "string") setAuthAddress(profile.address);
+    if (profile.diet) {
+      setDiet(profile.diet === "non-veg" ? "nonveg" : profile.diet);
+    }
+    if (Array.isArray(profile.allergens)) {
+      setAllergensInput(profile.allergens.join(", "));
+    } else if (
+      typeof profile.allergens === "string" &&
+      profile.allergens.trim()
+    ) {
+      try {
+        const parsed = JSON.parse(profile.allergens);
+        if (Array.isArray(parsed)) setAllergensInput(parsed.join(", "));
+      } catch {
+        setAllergensInput(profile.allergens);
+      }
+    }
+    if (typeof profile.default_budget === "number") {
+      setBudget(profile.default_budget);
+    }
+  }
+
+  async function fetchProfile(activeToken: string) {
+    try {
+      const res = await fetch(`${API_BASE}/api/profile`, {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
+      if (!res.ok) return;
+      const profile = await res.json();
+      applyProfileToUi(profile);
+    } catch {
+      // Ignore transient hydration errors
+    }
+  }
+
+  async function handleAuthSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError("");
+    setLoading("auth");
+    setStatus(authMode === "signup" ? "Creating account..." : "Signing in...");
+    try {
+      const endpoint =
+        authMode === "signup" ? "/api/auth/signup" : "/api/auth/login";
+      const resolvedCity =
+        authMode === "signup"
+          ? deriveCityFromAddress(authAddress, city)
+          : city;
+      const payload =
+        authMode === "signup"
+          ? {
+              name: authName.trim() || "Twiggy User",
+              email: authEmail.trim(),
+              password: authPassword,
+              city: resolvedCity,
+              address: authAddress.trim(),
+              diet,
+              allergens: allergensList,
+              default_budget: Number(budget) || 500,
+            }
+          : {
+              email: authEmail.trim(),
+              password: authPassword,
+            };
+
+      const res = await fetch(`${API_BASE}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.token) {
+        const detail =
+          res.status === 409
+            ? `${data.detail || "Email already registered."} Switch to Log In.`
+            : data.detail || `Auth failed (${res.status})`;
+        throw new Error(detail);
+      }
+
+      setToken(data.token);
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem("twiggy_token", data.token);
+      }
+      setCartData(null);
+      setConfirmationId("");
+      setOrderData(null);
+
+      if (data.user) {
+        applyProfileToUi(data.user);
+      } else {
+        await fetchProfile(data.token);
+      }
+      if (authMode === "signup") {
+        setCity(resolvedCity);
+      }
+
+      setAuthError("");
+      setAuthModalOpen(false);
+      setAuthPassword("");
+      setStatus(
+        `Signed in as ${data.user?.name || authEmail.trim()}`,
+        "ok"
+      );
+      pushLog(endpoint, true, data.user?.email || authEmail.trim());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Authentication failed.";
+      setAuthError(msg);
+      setStatus(msg, "error");
+      pushLog("auth", false, msg);
+    } finally {
+      setLoading(null);
+    }
+  }
+
+  async function handleSaveProfile(e: React.FormEvent) {
+    e.preventDefault();
+    if (!requireAuth("save your profile")) return;
+    setLoading("profile");
+    setStatus("Saving profile...");
+    try {
+      const resolvedCity = deriveCityFromAddress(authAddress, city);
+      const res = await fetch(`${API_BASE}/api/profile`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          city: resolvedCity,
+          address: authAddress,
+          diet,
+          allergens: allergensList,
+          default_budget: Number(budget) || 500,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || `Profile update failed (${res.status})`);
+      }
+      applyProfileToUi(data);
+      setCity(resolvedCity);
+      setProfileOpen(false);
+      setStatus("Profile saved.", "ok");
+      pushLog("PATCH /api/profile", true, `${diet} · ₹${budget}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Profile update failed.";
+      setStatus(msg, "error");
+      pushLog("PATCH /api/profile", false, msg);
+    } finally {
+      setLoading(null);
+    }
+  }
+
+  function handleLogout() {
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem("twiggy_token");
+    }
+    setToken("");
+    setUserProfile(null);
+    setCartData(null);
+    setConfirmationId("");
+    setOrderData(null);
+    setStatus("Signed out.", "neutral");
+  }
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const saved = window.localStorage.getItem("twiggy_token");
+    if (saved) {
+      setToken(saved);
+      fetchProfile(saved);
+    }
+  }, []);
+
+  async function handleClearCart() {
+    if (!requireAuth("clear your cart")) return;
+    const res = await fetch(`${API_BASE}/api/cart`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      setStatus(`Clear failed (${res.status}): ${txt}`, "error");
+      return;
+    }
+    setCartData(null);
+    setConfirmationId("");
+    setOrderData(null);
+    setStatus("Cart cleared in DB.", "ok");
+    pushLog("DELETE /api/cart", true, "cleared");
+  }
+
+  async function handleStreamChat() {
+    if (!requireAuth("use Genie chat")) return;
+    const prompt = promptInput.trim();
+    if (!prompt || isStreaming) return;
+
+    const userMsgId = `u-${Date.now()}`;
+    const assistantMsgId = `a-${Date.now() + 1}`;
+    setChatMessages((prev) => [
+      ...prev,
+      { id: userMsgId, role: "user", text: prompt, tools: [] },
+      { id: assistantMsgId, role: "assistant", text: "", tools: [] },
+    ]);
+
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+    setIsStreaming(true);
+    setStatus("Streaming Genie response...");
+
+    try {
+      const res = await fetch(`${API_BASE}/api/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          message: prompt,
+          city,
+          diet,
+          allergens: allergensList,
+          budget: Number(budget) || 500,
+        }),
+      });
+
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status} on /api/chat`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() || "";
+
+        for (const frame of frames) {
+          const line = frame.split("\n").find((l) => l.startsWith("data: "));
+          if (!line) continue;
+
+          let evt: Record<string, unknown>;
+          try {
+            evt = JSON.parse(line.slice(6));
+          } catch {
+            continue;
+          }
+
+          const kind = String(evt.type || "");
+          if (kind === "status" && typeof evt.text === "string") {
+            setStatus(evt.text);
+          } else if (kind === "tool_call" && typeof evt.tool === "string") {
+            const toolName = evt.tool;
+            setChatMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? { ...m, tools: [...m.tools, `→ ${toolName}`] }
+                  : m
+              )
+            );
+          } else if (kind === "tool_result" && typeof evt.tool === "string") {
+            const toolName = evt.tool;
+            const summary = String(evt.summary || "ok");
+            pushLog(toolName, true, summary);
+            setChatMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? { ...m, tools: [...m.tools, `✓ ${toolName} (${summary})`] }
+                  : m
+              )
+            );
+          } else if (
+            kind === "cart_update" &&
+            evt.data &&
+            typeof evt.data === "object"
+          ) {
+            const preview = evt.data as CartData;
+            setCartData(preview);
+            setConfirmationId(String(preview.confirmation_id || ""));
+          } else if (kind === "token" && typeof evt.text === "string") {
+            const chunk = evt.text;
+            setChatMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId ? { ...m, text: m.text + chunk } : m
+              )
+            );
+          } else if (kind === "done") {
+            setStatus("Preview ready · review cart & click Place Order.", "ok");
+          }
+        }
+      }
+    } catch (err) {
+      const msg =
+        err instanceof DOMException && err.name === "AbortError"
+          ? "Stream stopped."
+          : err instanceof Error
+            ? err.message
+            : "Stream failed.";
+      setStatus(msg, "error");
+      setChatMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantMsgId ? { ...m, text: m.text || msg } : m
+        )
+      );
+    } finally {
+      chatAbortRef.current = null;
+      setIsStreaming(false);
+    }
+  }
 
   function pushLog(tool: string, ok: boolean, summary: string) {
     const at = new Date().toLocaleTimeString([], {
@@ -390,10 +624,7 @@ async function handleStreamChat() {
   }
 
   async function handleSearch() {
-    if (!token) {
-      setStatus("Click New Eval Token first.", "error");
-      return;
-    }
+    if (!requireAuth("explore restaurants")) return;
     setLoading("search");
     setStatus(`Finding open restaurants in ${city}...`);
     try {
@@ -417,6 +648,7 @@ async function handleStreamChat() {
   }
 
   async function handleMenu(restaurant: Restaurant) {
+    if (!requireAuth("view menus")) return;
     setLoading(`menu:${restaurant.id}`);
     setSelectedRestaurant(restaurant);
     setStatus(`Opening ${restaurant.name}...`);
@@ -436,6 +668,7 @@ async function handleStreamChat() {
   }
 
   async function handleAdd(dish: Dish) {
+    if (!requireAuth("add items to cart")) return;
     setLoading(`add:${dish.id}`);
     setStatus(`Adding ${dish.name}...`);
     try {
@@ -457,10 +690,7 @@ async function handleStreamChat() {
   }
 
   async function handlePreview() {
-    if (!token) {
-      setStatus("Click New Eval Token first.", "error");
-      return;
-    }
+    if (!requireAuth("preview your order")) return;
     setLoading("preview");
     setStatus("Checking cart & guardrails...");
     try {
@@ -479,6 +709,7 @@ async function handleStreamChat() {
   }
 
   async function handlePlaceOrder() {
+    if (!requireAuth("place an order")) return;
     if (!confirmationId) {
       setStatus("Preview order first to confirm.", "error");
       return;
@@ -537,6 +768,37 @@ async function handleStreamChat() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            {/* Added M1 Auth & Profile buttons */}
+            <button
+              type="button"
+              onClick={() => {
+                setAuthError("");
+                setAuthModalOpen(true);
+              }}
+              className="rounded-full border border-white/25 bg-white/10 px-3 py-1.5 font-medium text-white transition hover:bg-white/20"
+            >
+              {userProfile?.email
+                ? userProfile.name || userProfile.email
+                : "Sign In / Sign Up"}
+            </button>
+            {token && (
+              <button
+                type="button"
+                onClick={() => setProfileOpen(true)}
+                className="rounded-full border border-cyan-200/35 bg-cyan-300/10 px-3 py-1.5 font-medium text-cyan-100 transition hover:bg-cyan-300/20"
+              >
+                Profile
+              </button>
+            )}
+            {token && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="rounded-full border border-white/15 bg-white/[0.05] px-3 py-1.5 text-white/75 transition hover:bg-white/10 hover:text-white"
+              >
+                Sign out
+              </button>
+            )}
             <span className="flex items-center gap-1.5 rounded-full border border-white/20 bg-white/[0.07] px-3 py-1.5 text-white/85 backdrop-blur-md">
               <span
                 className={`h-2 w-2 rounded-full ${
@@ -701,88 +963,89 @@ async function handleStreamChat() {
         </section>
 
         <section className={`${glassCard} p-5 sm:p-6`}>
-  <div className="flex flex-wrap items-center justify-between gap-2">
-    <div>
-      <h2 className="text-sm font-semibold tracking-wide text-white/95">
-        Genie Streaming Chat
-      </h2>
-      <p className="text-xs text-white/55">
-        Streams tool calls &amp; stops at preview — never auto-places orders.
-      </p>
-    </div>
-    <button
-      type="button"
-      onClick={() =>
-        setPromptInput(
-          "Order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I'm vegetarian"
-        )
-      }
-      className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] text-cyan-200 transition hover:bg-white/[0.12]"
-    >
-      Fill rubric prompt
-    </button>
-  </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold tracking-wide text-white/95">
+                Genie Streaming Chat
+              </h2>
+              <p className="text-xs text-white/55">
+                Streams tool calls &amp; stops at preview — never auto-places
+                orders.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                setPromptInput(
+                  "Order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I'm vegetarian"
+                )
+              }
+              className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] text-cyan-200 transition hover:bg-white/[0.12]"
+            >
+              Fill rubric prompt
+            </button>
+          </div>
 
-  <div className="mt-3 flex gap-2.5">
-    <input
-      className="flex-1 rounded-2xl border border-white/20 bg-black/25 px-4 py-2.5 text-sm text-white placeholder:text-white/35 focus:border-cyan-300/60 focus:outline-none"
-      value={promptInput}
-      onChange={(e) => setPromptInput(e.target.value)}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") handleStreamChat();
-      }}
-      placeholder="Ask Genie what to order..."
-    />
-    {isStreaming ? (
-      <button
-        type="button"
-        onClick={stopStreaming}
-        className="rounded-2xl border border-rose-300/40 bg-rose-400/20 px-4 py-2.5 text-sm font-semibold text-rose-100 transition hover:bg-rose-400/30"
-      >
-        Stop
-      </button>
-    ) : (
-      <button
-        type="button"
-        onClick={handleStreamChat}
-        className="rounded-2xl border border-cyan-200/40 bg-gradient-to-r from-cyan-300/80 via-sky-300/80 to-indigo-300/80 px-5 py-2.5 text-sm font-semibold text-slate-950 transition hover:brightness-110"
-      >
-        Send
-      </button>
-    )}
-  </div>
+          <div className="mt-3 flex gap-2.5">
+            <input
+              className="flex-1 rounded-2xl border border-white/20 bg-black/25 px-4 py-2.5 text-sm text-white placeholder:text-white/35 focus:border-cyan-300/60 focus:outline-none"
+              value={promptInput}
+              onChange={(e) => setPromptInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleStreamChat();
+              }}
+              placeholder="Ask Genie what to order..."
+            />
+            {isStreaming ? (
+              <button
+                type="button"
+                onClick={stopStreaming}
+                className="rounded-2xl border border-rose-300/40 bg-rose-400/20 px-4 py-2.5 text-sm font-semibold text-rose-100 transition hover:bg-rose-400/30"
+              >
+                Stop
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleStreamChat}
+                className="rounded-2xl border border-cyan-200/40 bg-gradient-to-r from-cyan-300/80 via-sky-300/80 to-indigo-300/80 px-5 py-2.5 text-sm font-semibold text-slate-950 transition hover:brightness-110"
+              >
+                Send
+              </button>
+            )}
+          </div>
 
-  {chatMessages.length > 0 && (
-    <div className="mt-4 max-h-64 space-y-2.5 overflow-y-auto pr-1">
-      {chatMessages.map((m) => (
-        <div
-          key={m.id}
-          className={`rounded-2xl border px-4 py-3 text-xs ${
-            m.role === "user"
-              ? "ml-auto max-w-2xl border-cyan-200/30 bg-cyan-300/10 text-white"
-              : "border-white/15 bg-black/25 text-white/90"
-          }`}
-        >
-          <p className="whitespace-pre-wrap leading-relaxed">
-            {m.text || (isStreaming ? "Thinking..." : "")}
-          </p>
-          {m.tools.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {m.tools.map((t, i) => (
-                <span
-                  key={`${m.id}-t-${i}`}
-                  className="rounded-full border border-white/15 bg-white/[0.06] px-2.5 py-0.5 font-mono text-[10px] text-cyan-100"
+          {chatMessages.length > 0 && (
+            <div className="mt-4 max-h-64 space-y-2.5 overflow-y-auto pr-1">
+              {chatMessages.map((m) => (
+                <div
+                  key={m.id}
+                  className={`rounded-2xl border px-4 py-3 text-xs ${
+                    m.role === "user"
+                      ? "ml-auto max-w-2xl border-cyan-200/30 bg-cyan-300/10 text-white"
+                      : "border-white/15 bg-black/25 text-white/90"
+                  }`}
                 >
-                  {t}
-                </span>
+                  <p className="whitespace-pre-wrap leading-relaxed">
+                    {m.text || (isStreaming ? "Thinking..." : "")}
+                  </p>
+                  {m.tools.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {m.tools.map((t, i) => (
+                        <span
+                          key={`${m.id}-t-${i}`}
+                          className="rounded-full border border-white/15 bg-white/[0.06] px-2.5 py-0.5 font-mono text-[10px] text-cyan-100"
+                        >
+                          {t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
               ))}
             </div>
           )}
-        </div>
-      ))}
-    </div>
-  )}
-</section>
+        </section>
 
         {/* Spatial 3-Column Floating Planes */}
         <div className="grid gap-6 lg:grid-cols-12">
@@ -909,7 +1172,9 @@ async function handleStreamChat() {
                             {d.veg_type}
                           </span>
                           <span className="text-white/60">
-                            {"🌶".repeat(Math.max(1, Math.min(3, d.spice_level)))}
+                            {"🌶".repeat(
+                              Math.max(1, Math.min(3, d.spice_level))
+                            )}
                           </span>
                         </div>
                       </div>
@@ -936,33 +1201,25 @@ async function handleStreamChat() {
                   Your Cart
                 </h2>
                 <div className="flex items-center gap-1.5">
-  {cartData && (
-    <>
-      <button
-        type="button"
-        onClick={handleClearCart}
-        className="rounded-full border border-rose-300/30 bg-rose-300/10 px-2.5 py-0.5 text-[10px] font-medium text-rose-100 transition hover:bg-rose-300/20"
-      >
-        Clear
-      </button>
-      <button
-        type="button"
-        onClick={() => setShowCartJson((v) => !v)}
-        className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[10px] font-medium text-white/75 transition hover:bg-white/20 hover:text-white"
-      >
-        {showCartJson ? "Hide JSON" : "JSON"}
-      </button>
-    </>
-  )}
-</div>
-                {cartData && (
-                  <button
-                    onClick={() => setShowCartJson((v) => !v)}
-                    className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[10px] font-medium text-white/75 transition hover:bg-white/20 hover:text-white"
-                  >
-                    {showCartJson ? "Hide JSON" : "JSON"}
-                  </button>
-                )}
+                  {cartData && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleClearCart}
+                        className="rounded-full border border-rose-300/30 bg-rose-300/10 px-2.5 py-0.5 text-[10px] font-medium text-rose-100 transition hover:bg-rose-300/20"
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowCartJson((v) => !v)}
+                        className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[10px] font-medium text-white/75 transition hover:bg-white/20 hover:text-white"
+                      >
+                        {showCartJson ? "Hide JSON" : "JSON"}
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
 
               {!cartData ? (
@@ -1130,6 +1387,203 @@ async function handleStreamChat() {
           </aside>
         </div>
       </main>
+
+      {/* Added M1 Auth Modal */}
+      {authModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-md">
+          <form
+            onSubmit={handleAuthSubmit}
+            className={`${glassCard} w-full max-w-md space-y-4 p-6`}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">
+                {authMode === "signup" ? "Create Twiggy Account" : "Sign In"}
+              </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthError("");
+                  setAuthModalOpen(false);
+                }}
+                className="text-xs text-white/60 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 rounded-2xl bg-black/30 p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode("login");
+                  setAuthError("");
+                }}
+                className={`rounded-xl py-2 font-medium ${
+                  authMode === "login"
+                    ? "bg-white text-slate-950"
+                    : "text-white/70"
+                }`}
+              >
+                Log In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode("signup");
+                  setAuthError("");
+                }}
+                className={`rounded-xl py-2 font-medium ${
+                  authMode === "signup"
+                    ? "bg-white text-slate-950"
+                    : "text-white/70"
+                }`}
+              >
+                Sign Up
+              </button>
+            </div>
+
+            {authMode === "signup" && (
+              <>
+                <input
+                  required
+                  placeholder="Full name"
+                  value={authName}
+                  onChange={(e) => setAuthName(e.target.value)}
+                  className="w-full rounded-2xl border border-white/20 bg-black/30 px-4 py-2.5 text-sm text-white outline-none"
+                />
+                <input
+                  placeholder="Delivery address"
+                  value={authAddress}
+                  onChange={(e) => setAuthAddress(e.target.value)}
+                  className="w-full rounded-2xl border border-white/20 bg-black/30 px-4 py-2.5 text-sm text-white outline-none"
+                />
+              </>
+            )}
+
+            <input
+              type="email"
+              required
+              placeholder="Email"
+              value={authEmail}
+              onChange={(e) => setAuthEmail(e.target.value)}
+              className="w-full rounded-2xl border border-white/20 bg-black/30 px-4 py-2.5 text-sm text-white outline-none"
+            />
+            <input
+              type="password"
+              required
+              placeholder="Password"
+              value={authPassword}
+              onChange={(e) => setAuthPassword(e.target.value)}
+              className="w-full rounded-2xl border border-white/20 bg-black/30 px-4 py-2.5 text-sm text-white outline-none"
+            />
+
+            {authError && (
+              <div className="rounded-2xl border border-rose-300/40 bg-rose-400/15 px-4 py-2.5 text-xs text-rose-100">
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={loading === "auth"}
+              className="w-full rounded-2xl bg-cyan-300 py-2.5 text-sm font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-50"
+            >
+              {loading === "auth"
+                ? "Please wait..."
+                : authMode === "signup"
+                  ? "Sign Up"
+                  : "Log In"}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Added M1 Profile Modal */}
+      {profileOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-md">
+          <form
+            onSubmit={handleSaveProfile}
+            className={`${glassCard} w-full max-w-md space-y-4 p-6`}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">
+                Profile &amp; Preferences
+              </h2>
+              <button
+                type="button"
+                onClick={() => setProfileOpen(false)}
+                className="text-xs text-white/60 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <label className="block space-y-1">
+                <span className="text-white/60">Address</span>
+                <input
+                  value={authAddress}
+                  onChange={(e) => setAuthAddress(e.target.value)}
+                  className="w-full rounded-2xl border border-white/20 bg-black/30 px-3.5 py-2.5 text-sm text-white outline-none"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-white/60">City</span>
+                <input
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  className="w-full rounded-2xl border border-white/20 bg-black/30 px-3.5 py-2.5 text-sm text-white outline-none"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-white/60">Diet</span>
+                <select
+                  value={diet}
+                  onChange={(e) => setDiet(e.target.value)}
+                  className="w-full rounded-2xl border border-white/20 bg-slate-900 px-3.5 py-2.5 text-sm text-white outline-none"
+                >
+                  <option value="veg">Veg</option>
+                  <option value="jain">Jain</option>
+                  <option value="eggetarian">Eggetarian</option>
+                  <option value="nonveg">Non-veg</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-white/60">
+                  Allergens (comma-separated)
+                </span>
+                <input
+                  value={allergensInput}
+                  onChange={(e) => setAllergensInput(e.target.value)}
+                  className="w-full rounded-2xl border border-white/20 bg-black/30 px-3.5 py-2.5 text-sm text-white outline-none"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-white/60">Default Budget (₹)</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={budget}
+                  onChange={(e) => setBudget(Number(e.target.value))}
+                  className="w-full rounded-2xl border border-white/20 bg-black/30 px-3.5 py-2.5 text-sm text-white outline-none"
+                />
+              </label>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading === "profile"}
+              className="w-full rounded-2xl bg-emerald-300 py-2.5 text-sm font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-50"
+            >
+              {loading === "profile" ? "Saving..." : "Save Profile"}
+            </button>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
