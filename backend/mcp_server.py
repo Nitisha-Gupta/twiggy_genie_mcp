@@ -3,7 +3,7 @@ import secrets
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel
 
 from auth import hash_token
@@ -12,6 +12,77 @@ from db import get_cursor
 from guardrails import check_dish_guardrails, confirmation_expiry, estimate_eta_min
 
 router = APIRouter(tags=["mcp"])
+
+RESTAURANT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "city": {"type": "string"},
+        "cuisine": {"type": "string"},
+        "description": {"type": "string"},
+        "lat": {"type": ["number", "null"]},
+        "lng": {"type": ["number", "null"]},
+        "rating": {"type": "number"},
+        "open_hours": {"type": ["string", "null"]},
+        "is_open": {"type": "boolean"},
+        "price_band": {"type": ["string", "null"]},
+        "min_prep": {"type": "integer"},
+        "min_dish_price": {"type": "integer"},
+        "estimated_eta_min": {"type": "integer"},
+    },
+    "required": ["id", "name", "city", "cuisine", "rating", "is_open", "estimated_eta_min"],
+}
+
+DISH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string"},
+        "restaurant_id": {"type": "string"},
+        "name": {"type": "string"},
+        "price": {"type": "integer"},
+        "veg_type": {"type": "string"},
+        "jain_friendly": {"type": "boolean"},
+        "spice_level": {"type": "integer"},
+        "prep_minutes": {"type": "integer"},
+    },
+    "required": ["id", "name", "price"],
+}
+
+CART_ITEM_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "dish_id": {"type": "string"},
+        "quantity": {"type": "integer"},
+        "name": {"type": "string"},
+        "price": {"type": "integer"},
+        "veg_type": {"type": "string"},
+        "jain_friendly": {"type": "boolean"},
+        "prep_minutes": {"type": "integer"},
+    },
+    "required": ["dish_id", "quantity", "price"],
+}
+
+CART_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "cart_id": {"type": "integer"},
+        "restaurant_id": {"type": ["string", "null"]},
+        "items": {"type": "array", "items": CART_ITEM_SCHEMA},
+        "total_amount": {"type": "integer"},
+    },
+    "required": ["items", "total_amount"],
+}
+
+ORDER_EVENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "status": {"type": "string"},
+        "note": {"type": "string"},
+        "created_at": {"type": "string"},
+    },
+    "required": ["status", "created_at"],
+}
 
 TOOLS = [
     {
@@ -28,6 +99,13 @@ TOOLS = [
                 "max_eta_min": {"type": "integer"},
             },
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "restaurants": {"type": "array", "items": RESTAURANT_SCHEMA},
+            },
+            "required": ["restaurants"],
+        },
     },
     {
         "name": "get_menu",
@@ -41,6 +119,26 @@ TOOLS = [
             },
             "required": ["restaurant_id"],
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "restaurant": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "name": {"type": "string"},
+                        "city": {"type": "string"},
+                        "cuisine": {"type": "string"},
+                        "description": {"type": "string"},
+                        "rating": {"type": "number"},
+                        "is_open": {"type": "boolean"},
+                    },
+                    "required": ["id", "name", "city", "rating", "is_open"],
+                },
+                "dishes": {"type": "array", "items": DISH_SCHEMA},
+            },
+            "required": ["restaurant", "dishes"],
+        },
     },
     {
         "name": "add_to_cart",
@@ -53,28 +151,66 @@ TOOLS = [
             },
             "required": ["dish_id"],
         },
+        "outputSchema": CART_SCHEMA,
     },
     {
         "name": "view_cart",
         "description": "Return current cart items, restaurant, and total.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "outputSchema": CART_SCHEMA,
     },
     {
         "name": "preview_order",
         "description": "Create a single-use confirmation_id for the current cart.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "place_order",
-        "description": "Place an order using a valid, unused confirmation_id.",
-        "inputSchema": {
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "outputSchema": {
             "type": "object",
             "properties": {
                 "confirmation_id": {"type": "string"},
+                "expires_at": {"type": "string"},
+                "restaurant_name": {"type": "string"},
+                "items": {"type": "array", "items": CART_ITEM_SCHEMA},
+                "total_amount": {"type": "integer"},
+                "requires_high_value_confirmation": {"type": "boolean"},
+            },
+            "required": [
+                "confirmation_id",
+                "expires_at",
+                "restaurant_name",
+                "items",
+                "total_amount",
+                "requires_high_value_confirmation",
+            ],
+        },
+    },
+    {
+        "name": "place_order",
+        "description": "Place an order using a valid, unused confirmation_id from preview_order.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "confirmation_id": {"type": "string", "minLength": 1},
                 "confirm_high_value": {"type": "boolean"},
                 "delivery_address": {"type": "string"},
             },
             "required": ["confirmation_id"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "order": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "status": {"type": "string"},
+                        "total_amount": {"type": "integer"},
+                        "delivery_address": {"type": "string"},
+                        "created_at": {"type": "string"},
+                    },
+                    "required": ["id", "status", "total_amount", "delivery_address", "created_at"],
+                },
+            },
+            "required": ["order"],
         },
     },
     {
@@ -85,6 +221,17 @@ TOOLS = [
             "properties": {"order_id": {"type": "integer"}},
             "required": ["order_id"],
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "integer"},
+                "status": {"type": "string"},
+                "total_amount": {"type": "integer"},
+                "delivery_address": {"type": "string"},
+                "events": {"type": "array", "items": ORDER_EVENT_SCHEMA},
+            },
+            "required": ["order_id", "status", "total_amount", "delivery_address", "events"],
+        },
     },
     {
         "name": "cancel_order",
@@ -93,6 +240,20 @@ TOOLS = [
             "type": "object",
             "properties": {"order_id": {"type": "integer"}},
             "required": ["order_id"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "order": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "status": {"type": "string"},
+                    },
+                    "required": ["id", "status"],
+                },
+            },
+            "required": ["order"],
         },
     },
 ]
@@ -240,8 +401,15 @@ def _call_tool(name: str, args: dict[str, Any], user: dict) -> dict[str, Any]:
                 return {"error": "Cart is empty"}
             cur.execute("SELECT * FROM restaurants WHERE id = %s", (cart["restaurant_id"],))
             restaurant = cur.fetchone()
-            if not restaurant["is_open"]:
+            if not restaurant or not restaurant["is_open"]:
                 return {"error": "Restaurant is closed"}
+
+            for item in cart["items"]:
+                cur.execute("SELECT * FROM dishes WHERE id = %s", (item["dish_id"],))
+                dish = cur.fetchone()
+                ok, _, reason = check_dish_guardrails(user, restaurant, dish)
+                if not ok:
+                    return {"error": reason or "Dish failed guardrails"}
 
             conf_id = f"conf_{secrets.token_urlsafe(12)}"
             expires_at = confirmation_expiry(10)
@@ -263,7 +431,9 @@ def _call_tool(name: str, args: dict[str, Any], user: dict) -> dict[str, Any]:
         }
 
     if name == "place_order":
-        conf_id = args["confirmation_id"]
+        conf_id = str(args.get("confirmation_id") or "").strip()
+        if not conf_id:
+            return {"error": "Valid confirmation_id from preview_order is required"}
         confirm_high = bool(args.get("confirm_high_value", False))
         address_override = args.get("delivery_address")
 
@@ -286,6 +456,19 @@ def _call_tool(name: str, args: dict[str, Any], user: dict) -> dict[str, Any]:
                 return {"error": "Cart changed since preview"}
             if _cart_hash(cart["restaurant_id"], cart["items"]) != conf["cart_hash"]:
                 return {"error": "Cart contents changed since preview"}
+
+            cur.execute("SELECT * FROM restaurants WHERE id = %s", (cart["restaurant_id"],))
+            restaurant = cur.fetchone()
+            if not restaurant or not restaurant["is_open"]:
+                return {"error": "Restaurant is closed"}
+
+            for item in cart["items"]:
+                cur.execute("SELECT * FROM dishes WHERE id = %s", (item["dish_id"],))
+                dish = cur.fetchone()
+                ok, _, reason = check_dish_guardrails(user, restaurant, dish)
+                if not ok:
+                    return {"error": reason or "Dish failed guardrails"}
+
             if cart["total_amount"] > HIGH_VALUE_THRESHOLD and not confirm_high:
                 return {"error": "Order exceeds 2000; pass confirm_high_value=true"}
 
@@ -347,15 +530,22 @@ def _call_tool(name: str, args: dict[str, Any], user: dict) -> dict[str, Any]:
 
 @router.post("/mcp")
 def mcp_endpoint(req: JsonRpcRequest, authorization: str | None = Header(default=None)):
+    if req.method == "notifications/initialized":
+        return Response(status_code=202)
+
+    if req.method == "ping":
+        return {"jsonrpc": "2.0", "id": req.id, "result": {}}
+
     user = _auth_user(authorization)
 
     if req.method == "initialize":
+        requested_version = (req.params or {}).get("protocolVersion") or "2024-11-05"
         return {
             "jsonrpc": "2.0",
             "id": req.id,
             "result": {
-                "protocolVersion": "2024-11-05",
-                "serverInfo": {"name": "twiggy-mcp", "version": "1.0.0"},
+                "protocolVersion": requested_version,
+                "serverInfo": {"name": "twiggy-mcp", "version": "1.1.0"},
                 "capabilities": {"tools": {}},
             },
         }
@@ -368,14 +558,14 @@ def mcp_endpoint(req: JsonRpcRequest, authorization: str | None = Header(default
         args = req.params.get("arguments") or {}
         try:
             payload = _call_tool(name, args, user)
-            return {
-                "jsonrpc": "2.0",
-                "id": req.id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
-                    "isError": "error" in payload,
-                },
+            is_error = bool("error" in payload or payload.get("blocked"))
+            result: dict[str, Any] = {
+                "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
+                "isError": is_error,
             }
+            if not is_error:
+                result["structuredContent"] = json.loads(json.dumps(payload, default=str))
+            return {"jsonrpc": "2.0", "id": req.id, "result": result}
         except Exception as exc:
             return {
                 "jsonrpc": "2.0",

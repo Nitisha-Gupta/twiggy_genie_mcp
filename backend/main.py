@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from auth import create_jwt, get_current_user, hash_password, hash_token, verify_password
 from db import get_cursor
+from genie_agent import run_genie_turn
 
 app = FastAPI(title="Twiggy Commerce API")
 
@@ -67,6 +68,7 @@ class EvalTokenRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str
+    conversation_id: str | None = None
     city: str | None = None
     diet: str | None = None
     allergens: list[str] | None = None
@@ -374,208 +376,20 @@ async def stream_chat(
 
         try:
             constraints = _parse_constraints(req)
-            yield _sse({"type": "status", "text": "Parsing constraints..."})
+            yield _sse({"type": "status", "text": "Running Genie agent..."})
             yield _sse({"type": "constraints", "data": constraints})
 
-            city = constraints["city"] or user.get("city") or "Bengaluru"
-            budget = (
-                constraints["budget"]
-                if constraints["budget"] is not None
-                else user.get("default_budget")
-            )
-            strict_budget = bool(constraints.get("strict_budget"))
-            max_eta = constraints["max_eta_min"]
-            min_spice = constraints["min_spice"]
-
-            user_allergens = _parse_allergens(user.get("allergens"))
-            req_allergens = {str(a).strip().lower() for a in (constraints["allergens"] or []) if str(a).strip()}
-            allergens = req_allergens or user_allergens
-            diet = (constraints["diet"] or user.get("diet") or "").lower()
-
-            effective_user = {**user, "diet": diet} if diet else user
-
-            # Inspect existing cart so we accumulate items instead of wiping previous chat orders
-            existing_rid: str | None = None
-            existing_dish_ids: set[str] = set()
-            with get_cursor() as cur:
-                cur.execute("SELECT id, restaurant_id FROM carts WHERE user_id = %s", (user["id"],))
-                cart_row = cur.fetchone()
-                if cart_row:
-                    existing_rid = cart_row["restaurant_id"]
-                    cur.execute(
-                        "SELECT dish_id FROM cart_items WHERE cart_id = %s",
-                        (cart_row["id"],),
-                    )
-                    existing_dish_ids = {r["dish_id"] for r in cur.fetchall()}
-
-            search_args = {"city": city, "open_only": True}
-            if max_eta is not None:
-                search_args["max_eta_min"] = max_eta
-
-            yield _sse({"type": "tool_call", "tool": "search_restaurants", "args": search_args})
-            restaurants_res = await _call_tool_internal("search_restaurants", search_args, effective_user)
-            restaurants = restaurants_res.get("restaurants", [])
-            yield _sse({
-                "type": "tool_result",
-                "tool": "search_restaurants",
-                "summary": f"{len(restaurants)} matching restaurants",
-            })
-
-            best_strict: tuple[tuple, dict, dict] | None = None
-            best_fallback: tuple[tuple, dict, dict] | None = None
-            menus_by_rid: dict[str, list[dict]] = {}
-            seen_veg_types: set[str] = set()
-
-            # Prioritize the active cart's restaurant first when accumulating multiple items
-            ordered_restaurants = list(restaurants)
-            if existing_rid:
-                ordered_restaurants.sort(key=lambda r: 0 if r.get("id") == existing_rid else 1)
-
-            scan_list = ordered_restaurants[:25]
-            yield _sse({"type": "status", "text": f"Checking {len(scan_list)} menus..."})
-
-            for r in scan_list:
-                rid = r["id"]
-                menu_args = {"restaurant_id": rid}
-                yield _sse({"type": "tool_call", "tool": "get_menu", "args": menu_args})
-                menu_res = await _call_tool_internal("get_menu", menu_args, effective_user)
-                dishes = menu_res.get("dishes", [])
-                menus_by_rid[rid] = dishes
-                yield _sse({
-                    "type": "tool_result",
-                    "tool": "get_menu",
-                    "summary": f"{rid} · {len(dishes)} dishes",
-                })
-
-                for d in dishes:
-                    price = int(d.get("price") or 0)
-                    spice = int(d.get("spice_level") or 0)
-                    norm_veg = _norm_veg(d)
-                    if norm_veg:
-                        seen_veg_types.add(norm_veg)
-                    dish_allergens = _parse_allergens(d.get("allergens"))
-
-                    # Hard guards: allergens and explicit diet
-                    if allergens and (dish_allergens & allergens):
-                        continue
-                    if not _matches_diet(norm_veg, diet):
-                        continue
-
-                    within_budget = (budget is None) or (price <= budget)
-                    meets_spice = spice >= min_spice
-
-                    if within_budget and meets_spice:
-                        score = _dish_score(d, rid, budget, min_spice, existing_rid, existing_dish_ids)
-                        if best_strict is None or score < best_strict[0]:
-                            best_strict = (score, d, r)
-                    elif diet == "nonveg" and not strict_budget:
-                        score = _dish_score(d, rid, budget, min_spice, existing_rid, existing_dish_ids)
-                        if best_fallback is None or score < best_fallback[0]:
-                            best_fallback = (score, d, r)
-
-            # Secondary non-veg fallback across remaining restaurants (still respects allergens & strict_budget)
-            if best_strict is None and best_fallback is None and diet == "nonveg" and not strict_budget:
-                for r in ordered_restaurants[25:]:
-                    rid = r["id"]
-                    dishes = menus_by_rid.get(rid)
-                    if dishes is None:
-                        menu_args = {"restaurant_id": rid}
-                        yield _sse({"type": "tool_call", "tool": "get_menu", "args": menu_args})
-                        menu_res = await _call_tool_internal("get_menu", menu_args, effective_user)
-                        dishes = menu_res.get("dishes", [])
-                        menus_by_rid[rid] = dishes
-                        yield _sse({
-                            "type": "tool_result",
-                            "tool": "get_menu",
-                            "summary": f"{rid} · {len(dishes)} dishes (nonveg fallback)",
-                        })
-
-                    for d in dishes:
-                        norm_veg = _norm_veg(d)
-                        dish_allergens = _parse_allergens(d.get("allergens"))
-                        if allergens and (dish_allergens & allergens):
-                            continue
-                        if norm_veg in ("veg", "vegetarian", "jain", "egg", "eggetarian"):
-                            continue
-                        score = _dish_score(d, rid, budget, min_spice, existing_rid, existing_dish_ids)
-                        if best_fallback is None or score < best_fallback[0]:
-                            best_fallback = (score, d, r)
-
-            relaxed_note = ""
-            if best_strict is not None:
-                _, chosen_dish, chosen_restaurant = best_strict
-            elif best_fallback is not None:
-                _, chosen_dish, chosen_restaurant = best_fallback
-                reasons = []
-                if budget is not None and int(chosen_dish.get("price") or 0) > budget:
-                    reasons.append(f"price ₹{chosen_dish.get('price')} > ₹{budget} cap")
-                if int(chosen_dish.get("spice_level") or 0) < min_spice:
-                    reasons.append(f"spice {chosen_dish.get('spice_level')} < {min_spice}")
-                if reasons:
-                    relaxed_note = f" *(relaxed: {', '.join(reasons)})*"
-            else:
-                chosen_dish = None
-                chosen_restaurant = None
-
-            if not chosen_dish:
-                veg_hint = f" (seen veg_types: {', '.join(sorted(seen_veg_types))})" if seen_veg_types else ""
-                reply = (
-                    f"I couldn't find a dish in {city} matching all constraints "
-                    f"(diet={diet or 'any'}, budget={f'₹{budget}' if budget else 'any'}, "
-                    f"ETA={f'{max_eta}m' if max_eta else 'any'}, spice>={min_spice}). "
-                    f"Try raising the budget or ETA.{veg_hint}"
-                )
-                yield _sse({"type": "token", "text": reply})
-                yield _sse({"type": "done"})
-                return
-
-            if existing_rid and chosen_restaurant and existing_rid != chosen_restaurant["id"]:
-                msg = (
-                    f"Your cart already has items from **{existing_rid}**, and **{chosen_dish['name']}** "
-                    f"is from **{chosen_restaurant['name']} ({chosen_restaurant['id']})**. "
-                    f"Click **Clear** to start a new restaurant order, or ask for a dish from {existing_rid}."
-                )
-                yield _sse({"type": "error", "text": msg})
-                yield _sse({"type": "done"})
-                return
-
-            add_args = {"dish_id": chosen_dish["id"], "quantity": 1}
-            yield _sse({"type": "tool_call", "tool": "add_to_cart", "args": add_args})
-            cart_res = await _call_tool_internal("add_to_cart", add_args, effective_user)
-            if cart_res.get("blocked") or cart_res.get("error"):
-                msg = cart_res.get("message") or cart_res.get("error")
-                yield _sse({"type": "error", "text": str(msg)})
-                yield _sse({"type": "done"})
-                return
-            yield _sse({
-                "type": "tool_result",
-                "tool": "add_to_cart",
-                "summary": f"{chosen_dish['id']} · ₹{cart_res.get('total_amount', 0)}",
-            })
-
-            yield _sse({"type": "tool_call", "tool": "preview_order", "args": {}})
-            preview_res = await _call_tool_internal("preview_order", {}, effective_user)
-            if preview_res.get("error"):
-                yield _sse({"type": "error", "text": str(preview_res["error"])})
-                yield _sse({"type": "done"})
-                return
-            yield _sse({
-                "type": "tool_result",
-                "tool": "preview_order",
-                "summary": f"id {preview_res.get('confirmation_id', 'none')}",
-            })
-
-            yield _sse({"type": "cart_update", "data": preview_res})
-
-            item_count = len(preview_res.get("items") or [])
-            reply = (
-                f"Found **{chosen_dish['name']}** (₹{chosen_dish['price']}, spice {chosen_dish['spice_level']}/5) "
-                f"at **{chosen_restaurant['name']}** (~{chosen_restaurant.get('estimated_eta_min', '?')} min){relaxed_note}. "
-                f"Added to your cart ({item_count} item{'s' if item_count != 1 else ''} total) and refreshed the preview—click **Place Order** to confirm."
-            )
-            for chunk in reply.split(" "):
-                yield _sse({"type": "token", "text": chunk + " "})
-            yield _sse({"type": "done"})
+            for evt in run_genie_turn(
+                message=req.message,
+                user=user,
+                parsed_constraints=constraints,
+                session_id=req.conversation_id,
+            ):
+                if evt.get("type") == "token" and isinstance(evt.get("text"), str):
+                    for chunk in evt["text"].split(" "):
+                        yield _sse({"type": "token", "text": chunk + " "})
+                else:
+                    yield _sse(evt)
 
         except HTTPException as e:
             yield _sse({"type": "error", "text": f"HTTP {e.status_code}: {e.detail}"})
