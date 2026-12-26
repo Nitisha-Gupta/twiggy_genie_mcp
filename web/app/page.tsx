@@ -132,6 +132,9 @@ export default function HomePage() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const chatAbortRef = useRef<AbortController | null>(null);
+  const conversationIdRef = useRef<string>(
+    `conv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
   const [loading, setLoading] = useState<string | null>(null);
   const [showCartJson, setShowCartJson] = useState(false);
   const [showOrderJson, setShowOrderJson] = useState(false);
@@ -426,11 +429,15 @@ export default function HomePage() {
       { id: userMsgId, role: "user", text: prompt, tools: [] },
       { id: assistantMsgId, role: "assistant", text: "", tools: [] },
     ]);
+    setPromptInput("");
 
     const controller = new AbortController();
     chatAbortRef.current = controller;
     setIsStreaming(true);
     setStatus("Streaming Genie response...");
+
+    let placedOrderInTurn = false;
+    let sawErrorInTurn = false;
 
     try {
       const res = await fetch(`${API_BASE}/api/chat`, {
@@ -442,6 +449,8 @@ export default function HomePage() {
         signal: controller.signal,
         body: JSON.stringify({
           message: prompt,
+          conversation_id: conversationIdRef.current,
+          session_id: conversationIdRef.current,
           city,
           diet,
           allergens: allergensList,
@@ -480,6 +489,7 @@ export default function HomePage() {
             setStatus(evt.text);
           } else if (kind === "tool_call" && typeof evt.tool === "string") {
             const toolName = evt.tool;
+            setStatus(`Running ${toolName}...`);
             setChatMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantMsgId
@@ -491,6 +501,14 @@ export default function HomePage() {
             const toolName = evt.tool;
             const summary = String(evt.summary || "ok");
             pushLog(toolName, true, summary);
+            if (
+              toolName === "place_order" &&
+              !summary.toLowerCase().includes("err")
+            ) {
+              placedOrderInTurn = true;
+              setCartData(null);
+              setConfirmationId("");
+            }
             setChatMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantMsgId
@@ -504,8 +522,50 @@ export default function HomePage() {
             typeof evt.data === "object"
           ) {
             const preview = evt.data as CartData;
-            setCartData(preview);
-            setConfirmationId(String(preview.confirmation_id || ""));
+            const items = Array.isArray(preview.items) ? preview.items : [];
+            if (items.length === 0 && !preview.confirmation_id) {
+              setCartData(null);
+              setConfirmationId("");
+            } else {
+              setCartData(preview);
+              setConfirmationId(String(preview.confirmation_id || ""));
+            }
+          } else if (
+            kind === "order_placed" &&
+            evt.data &&
+            typeof evt.data === "object"
+          ) {
+            const rawData = evt.data as Record<string, unknown>;
+            const nestedOrder =
+              rawData.order && typeof rawData.order === "object"
+                ? (rawData.order as OrderData["order"])
+                : (rawData as OrderData["order"]);
+            const normalizedOrder: OrderData = {
+              ...rawData,
+              order: nestedOrder,
+            };
+            placedOrderInTurn = true;
+            setOrderData(normalizedOrder);
+            setCartData(null);
+            setConfirmationId("");
+            const oid = nestedOrder?.id ?? "";
+            setStatus(oid ? `Order #${oid} placed!` : "Order placed!", "ok");
+            pushLog("order_placed", true, oid ? `order #${oid}` : "placed");
+          } else if (kind === "error") {
+            const errText =
+              typeof evt.text === "string" && evt.text.trim()
+                ? evt.text.trim()
+                : "Genie encountered an error.";
+            sawErrorInTurn = true;
+            setConfirmationId("");
+            setStatus(errText, "error");
+            setChatMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? { ...m, text: m.text || errText }
+                  : m
+              )
+            );
           } else if (kind === "token" && typeof evt.text === "string") {
             const chunk = evt.text;
             setChatMessages((prev) =>
@@ -514,7 +574,12 @@ export default function HomePage() {
               )
             );
           } else if (kind === "done") {
-            setStatus("Preview ready · review cart & click Place Order.", "ok");
+            if (!placedOrderInTurn && !sawErrorInTurn) {
+              setStatus(
+                "Preview ready · review cart & click Place Order.",
+                "ok"
+              );
+            }
           }
         }
       }
@@ -721,6 +786,7 @@ export default function HomePage() {
         confirmation_id: confirmationId,
       })) as OrderData;
       setOrderData(data);
+      setCartData(null);
       setConfirmationId("");
       setStatus(`Order #${data.order?.id ?? ""} confirmed!`, "ok");
       pushLog("place_order", true, `order #${data.order?.id ?? "?"}`);
@@ -1323,6 +1389,15 @@ export default function HomePage() {
                       {orderStatus.replaceAll("_", " ")}
                     </span>
                   </div>
+
+                  {typeof orderData.order?.total_amount === "number" && (
+                    <div className="flex items-center justify-between text-xs text-white/70">
+                      <span>{orderData.order?.restaurant_name || "Total"}</span>
+                      <span className="font-semibold text-white">
+                        ₹{orderData.order.total_amount}
+                      </span>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-5 gap-1.5">
                     {ORDER_STEPS.map((step, idx) => (
