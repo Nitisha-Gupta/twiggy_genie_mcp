@@ -141,6 +141,27 @@ TOOLS = [
         },
     },
     {
+        "name": "get_usual_order",
+        "description": "Fetch the user's most-ordered restaurant and items from past orders (G2 preference memory).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "restaurant_query": {"type": "string"},
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "found": {"type": "boolean"},
+                "restaurant_id": {"type": ["string", "null"]},
+                "restaurant_name": {"type": ["string", "null"]},
+                "order_count": {"type": "integer"},
+                "items": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["found", "items"],
+        },
+    },
+    {
         "name": "add_to_cart",
         "description": "Add a dish to the user's cart after enforcing diet and allergen guardrails.",
         "inputSchema": {
@@ -282,6 +303,63 @@ def _auth_user(authorization: str | None) -> dict:
         return dict(row)
 
 
+def _fetch_usual_order(user_id: int, restaurant_query: str | None = None) -> dict[str, Any]:
+    pattern = f"%{restaurant_query.strip()}%" if restaurant_query and restaurant_query.strip() else None
+    with get_cursor() as cur:
+        cur.execute(
+            """
+            SELECT o.restaurant_id,
+                   COALESCE(r.name, o.restaurant_id) AS restaurant_name,
+                   COUNT(DISTINCT o.id)::int AS order_count
+            FROM orders o
+            LEFT JOIN restaurants r ON r.id = o.restaurant_id
+            WHERE o.user_id = %s
+              AND o.status <> 'CANCELLED'
+              AND (%s IS NULL OR LOWER(COALESCE(r.name, o.restaurant_id)) LIKE LOWER(%s))
+            GROUP BY o.restaurant_id, r.name
+            ORDER BY order_count DESC, MAX(o.created_at) DESC
+            LIMIT 1
+            """,
+            (user_id, pattern, pattern),
+        )
+        rest = cur.fetchone()
+        if not rest:
+            return {"found": False, "restaurant_id": None, "restaurant_name": None, "order_count": 0, "items": []}
+
+        rid = rest["restaurant_id"]
+        rname = rest["restaurant_name"]
+        order_count = int(rest["order_count"] or 0)
+
+        # Extract frequent items from orders.items_snapshot JSONB so it works even without a separate order_items table
+        cur.execute(
+            """
+            SELECT elem->>'dish_id' AS dish_id,
+                   COALESCE(MAX(elem->>'name'), elem->>'dish_id') AS name,
+                   SUM(COALESCE((elem->>'quantity')::int, 1))::int AS total_qty
+            FROM orders o
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(o.items_snapshot) = 'array' THEN o.items_snapshot ELSE '[]'::jsonb END
+            ) AS elem
+            WHERE o.user_id = %s
+              AND o.restaurant_id = %s
+              AND o.status <> 'CANCELLED'
+            GROUP BY elem->>'dish_id'
+            ORDER BY total_qty DESC
+            LIMIT 4
+            """,
+            (user_id, rid),
+        )
+        items = [dict(r) for r in (cur.fetchall() or []) if r.get("dish_id")]
+
+    return {
+        "found": True,
+        "restaurant_id": rid,
+        "restaurant_name": rname,
+        "order_count": order_count,
+        "items": items,
+    }
+
+
 def _call_tool(name: str, args: dict[str, Any], user: dict) -> dict[str, Any]:
     if name == "search_restaurants":
         city = args.get("city") or user["city"]
@@ -356,6 +434,9 @@ def _call_tool(name: str, args: dict[str, Any], user: dict) -> dict[str, Any]:
             },
             "dishes": safe,
         }
+
+    if name == "get_usual_order":
+        return _fetch_usual_order(int(user["id"]), args.get("restaurant_query"))
 
     if name == "add_to_cart":
         dish_id = args["dish_id"]
@@ -470,7 +551,10 @@ def _call_tool(name: str, args: dict[str, Any], user: dict) -> dict[str, Any]:
                     return {"error": reason or "Dish failed guardrails"}
 
             if cart["total_amount"] > HIGH_VALUE_THRESHOLD and not confirm_high:
-                return {"error": "Order exceeds 2000; pass confirm_high_value=true"}
+                return {
+                    "error": f"Order total ₹{cart['total_amount']} exceeds ₹{HIGH_VALUE_THRESHOLD}; re-confirm with confirm_high_value=true",
+                    "requires_high_value_confirmation": True,
+                }
 
             address = address_override or user["address"] or user["city"]
             cur.execute(
@@ -484,7 +568,10 @@ def _call_tool(name: str, args: dict[str, Any], user: dict) -> dict[str, Any]:
             order = dict(cur.fetchone())
             order["created_at"] = order["created_at"].isoformat()
             cur.execute("INSERT INTO order_events (order_id, status, note) VALUES (%s, 'PLACED', 'Order confirmed')", (order["id"],))
-            cur.execute("UPDATE order_confirmations SET used_at = NOW() WHERE id = %s", (conf["id"],))
+            cur.execute(
+                "UPDATE order_confirmations SET used_at = NOW(), high_value_confirmed = %s WHERE id = %s",
+                (confirm_high, conf["id"]),
+            )
             cur.execute("DELETE FROM cart_items WHERE cart_id = %s", (cart["cart_id"],))
             cur.execute("UPDATE carts SET restaurant_id = NULL, updated_at = NOW() WHERE id = %s", (cart["cart_id"],))
         return {"order": order}

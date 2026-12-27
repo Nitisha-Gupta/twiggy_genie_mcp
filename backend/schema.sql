@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS order_confirmations (
     cart_snapshot JSONB NOT NULL,
     cart_hash TEXT NOT NULL,
     total_amount INTEGER NOT NULL,
+    high_value_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
     expires_at TIMESTAMPTZ NOT NULL,
     used_at TIMESTAMPTZ
 );
@@ -89,5 +90,23 @@ CREATE TABLE IF NOT EXISTS order_events (
     order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
     status TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Bonus: Group orders via shared link
+CREATE TABLE IF NOT EXISTS group_orders (
+    code TEXT PRIMARY KEY,
+    owner_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    city TEXT NOT NULL DEFAULT 'Bengaluru',
+    restaurant_id TEXT REFERENCES restaurants(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS group_order_items (
+    id SERIAL PRIMARY KEY,
+    code TEXT NOT NULL REFERENCES group_orders(code) ON DELETE CASCADE,
+    member_name TEXT NOT NULL,
+    dish_id TEXT NOT NULL REFERENCES dishes(id) ON DELETE CASCADE,
+    quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity > 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

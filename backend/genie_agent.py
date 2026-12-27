@@ -14,22 +14,59 @@ from google.genai import types
 
 from db import get_cursor
 from guardrails import check_dish_guardrails
-from mcp_server import TOOLS, _call_tool
+from mcp_server import TOOLS, _call_tool, _fetch_usual_order
+from hinglish_order import handle_hinglish_order, is_hinglish_order
+from hinglish_order import extract_hinglish_dish_query, handle_hinglish_order, is_hinglish_order
 
 _CONFIRM_RE = re.compile(
-    r"^\s*(yes|y|yeah|yep|yup|confirm|confirmed|place\s*(?:it|order)|go\s*ahead|do\s*it|ok|okay)\s*[!.?]*\s*$",
+    r"^\s*(yes|y|yeah|yep|yup|confirm|confirmed|place\s*(?:it|order)|go\s*ahead|do\s*it|ok|okay|haan|ha|pakka|bilkul)\s*[!.?]*\s*$",
     re.IGNORECASE,
 )
 _REJECT_RE = re.compile(
-    r"^\s*(no|n|nope|cancel|abort|never\s*mind|stop)\s*[!.?]*\s*$",
+    r"^\s*(no|n|nope|cancel|abort|never\s*mind|stop|nahi|mat\s*karo|rehne\s*do)\s*[!.?]*\s*$",
     re.IGNORECASE,
 )
+_USUAL_RE = re.compile(r"\b(my\s+usual|the\s+usual|usual|reorder|mera\s+usual)\b", re.IGNORECASE)
 _STOPWORDS = {
     "i", "want", "to", "have", "order", "get", "me", "please", "a", "an", "the",
     "some", "something", "for", "with", "not", "no", "without", "instead", "of",
     "swap", "replace", "veg", "vegetarian", "jain", "egg", "eggetarian", "nonveg",
     "non", "spicy", "mild", "food", "dish", "in", "at", "under", "below",
 }
+
+TOOL_LABELS: dict[str, str] = {
+    "search_restaurants": "Searching open restaurants",
+    "get_menu": "Reading menu",
+    "get_usual_order": "Checking past orders",
+    "add_to_cart": "Adding item to cart",
+    "view_cart": "Checking cart",
+    "preview_order": "Calculating subtotal & guardrails",
+    "place_order": "Placing order",
+    "track_order": "Tracking order",
+    "cancel_order": "Cancelling order",
+}
+
+
+def format_tool_trace(
+    tool_name: str,
+    args: dict[str, Any] | None = None,
+    summary: str | None = None,
+) -> str:
+    base = TOOL_LABELS.get(tool_name, tool_name.replace("_", " ").capitalize())
+    detail = ""
+    if args:
+        if args.get("city"):
+            detail = f"in {args['city']}"
+        elif args.get("restaurant_id"):
+            detail = str(args["restaurant_id"])
+        elif args.get("restaurant_query"):
+            detail = str(args["restaurant_query"])
+        elif args.get("dish_id"):
+            detail = str(args["dish_id"])
+        elif args.get("order_id"):
+            detail = f"#{args['order_id']}"
+    text = f"{base} · {detail}" if detail else base
+    return f"{text} — {summary}" if summary else text
 
 
 @dataclass
@@ -44,6 +81,7 @@ class GenieSession:
     min_spice: int | None = None
     pending_confirmation_id: str | None = None
     pending_preview: dict[str, Any] | None = None
+    pending_high_value_confirmation_id: str | None = None
     history: list[types.Content] = field(default_factory=list)
     updated_at: float = field(default_factory=time.time)
 
@@ -162,30 +200,46 @@ def _extract_dish_intents(msg: str) -> tuple[list[str], list[str]]:
     return tokens, excluded
 
 
-def _format_preview_summary(preview: dict[str, Any]) -> str:
+def _format_preview_summary(preview: dict[str, Any], high_value_pending: bool = False) -> str:
     items = preview.get("items") or []
+    total = preview.get("total_amount", 0)
     lines = [
-        f"Cart preview for **{preview.get('restaurant_name') or 'restaurant'}** (total: **₹{preview.get('total_amount', 0)}**):"
+        f"Cart preview for **{preview.get('restaurant_name') or 'restaurant'}** (total: **₹{total}**):"
     ]
     for it in items:
         lines.append(f"- {it.get('name') or it.get('dish_id')} × {it.get('quantity', 1)} (₹{it.get('price', 0)} each)")
     lines.append(f"Confirmation ID: `{preview.get('confirmation_id')}`")
-    lines.append('Reply **"yes"** to place this order, or tell me any changes (e.g. "make it three").')
+    if high_value_pending or bool(preview.get("requires_high_value_confirmation")):
+        lines.append(
+            f"High-value order (> ₹2,000): reply **\"yes\"** once to verify this total, "
+            f"and **\"yes\"** a second time to place the order."
+        )
+    else:
+        lines.append('Reply **"yes"** to place this order, or tell me any changes (e.g. "make it three").')
     return "\n".join(lines)
 
 
 def _build_system_instruction(user: dict[str, Any], session: GenieSession) -> str:
+    usual = _fetch_usual_order(int(user["id"]))
+    usual_line = ""
+    if usual.get("found") and usual.get("items"):
+        top = ", ".join(f"{it.get('name') or it.get('dish_id')} x{it.get('total_qty', 1)}" for it in usual["items"])
+        usual_line = (
+            f"Past usual order: {usual['restaurant_name']} ({usual['order_count']} orders) — {top}.\n"
+        )
     return (
         "You are Genie, a helpful food-ordering assistant for Twiggy.\n"
         f"User profile: city={session.city or user.get('city') or 'Bengaluru'}, "
         f"diet={session.diet or user.get('diet') or 'veg'}, "
         f"allergens={session.allergens or user.get('allergens') or []}, "
         f"budget={session.budget or user.get('default_budget') or 500}.\n"
+        f"{usual_line}"
         f"Pending confirmation_id: {session.pending_confirmation_id or 'none'}.\n"
         "Rules:\n"
-        "1. Use tools for ordering, menus, carts, and orders; answer general questions directly.\n"
-        "2. Never call place_order unless the user explicitly confirms ('yes', 'confirm', 'place order').\n"
-        "3. Always end cart/order edits with preview_order."
+        "1. Use tools for ordering, menus, carts, and orders; use get_usual_order when asked about past/usual orders.\n"
+        "2. Never call place_order unless the user explicitly confirms ('yes', 'confirm', 'place order', 'haan').\n"
+        "3. Always end cart/order edits with preview_order.\n"
+        "4. If the user writes in Hinglish (e.g. 'ek spicy dosa manga do'), reply naturally in concise Hinglish while keeping prices and confirmation prompts clear."
     )
 
 
@@ -216,6 +270,33 @@ def _openai_compat_chat(
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="ignore")
         raise RuntimeError(f"{exc.code} {exc.reason}: {detail}") from exc
+
+
+def _resolve_place_order_args(
+    tool_args: dict[str, Any],
+    session: GenieSession,
+    user_confirmed: bool,
+) -> tuple[bool, str | None, dict[str, Any]]:
+    conf_id = session.pending_confirmation_id
+    if not user_confirmed or not conf_id:
+        return False, "Explicit confirmation required before place_order.", tool_args
+
+    preview_total = int((session.pending_preview or {}).get("total_amount") or 0)
+    requires_hv = bool((session.pending_preview or {}).get("requires_high_value_confirmation")) or preview_total > 2000
+
+    if requires_hv and session.pending_high_value_confirmation_id != conf_id:
+        session.pending_high_value_confirmation_id = conf_id
+        return (
+            False,
+            f"Order total is ₹{preview_total} (above ₹2,000). Reply 'yes' once more to confirm this high-value order.",
+            tool_args,
+        )
+
+    resolved = dict(tool_args)
+    resolved["confirmation_id"] = conf_id
+    if requires_hv:
+        resolved["confirm_high_value"] = True
+    return True, None, resolved
 
 
 def _run_openai_compat_loop(
@@ -261,13 +342,20 @@ def _run_openai_compat_loop(
                 tool_args = {}
 
             if tool_name == "place_order":
-                if not user_confirmed or not session.pending_confirmation_id:
-                    payload = {"blocked": True, "error": "Explicit confirmation required before place_order."}
+                allowed, block_reason, tool_args = _resolve_place_order_args(tool_args, session, user_confirmed)
+                if not allowed:
+                    payload = {"blocked": True, "error": block_reason}
+                    if session.pending_preview and session.pending_high_value_confirmation_id == session.pending_confirmation_id:
+                        final_text = _format_preview_summary(session.pending_preview, high_value_pending=True)
                     messages.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": json.dumps(payload)})
                     continue
-                tool_args["confirmation_id"] = session.pending_confirmation_id
 
-            yield {"type": "tool_call", "tool": tool_name, "args": tool_args}
+            yield {
+                "type": "tool_call",
+                "tool": tool_name,
+                "args": tool_args,
+                "label": format_tool_trace(tool_name, tool_args),
+            }
             payload = _parse_tool_payload(_call_tool(tool_name, tool_args, user))
 
             summary = "ok"
@@ -275,6 +363,8 @@ def _run_openai_compat_loop(
                 summary = f"{len(payload.get('restaurants') or [])} restaurants"
             elif tool_name == "get_menu":
                 summary = f"{tool_args.get('restaurant_id')} · {len(payload.get('dishes') or [])} dishes"
+            elif tool_name == "get_usual_order":
+                summary = payload.get("restaurant_name") or "none"
             elif tool_name == "add_to_cart":
                 summary = f"{tool_args.get('dish_id')} · ₹{payload.get('total_amount', 0)}"
             elif tool_name == "view_cart" and not payload.get("error"):
@@ -286,19 +376,27 @@ def _run_openai_compat_loop(
                 else:
                     session.pending_confirmation_id = payload.get("confirmation_id")
                     session.pending_preview = payload
+                    session.pending_high_value_confirmation_id = None
                     yield {"type": "cart_update", "data": payload}
             elif tool_name == "place_order" and not payload.get("error") and not payload.get("blocked"):
                 session.pending_confirmation_id = None
                 session.pending_preview = None
+                session.pending_high_value_confirmation_id = None
                 user_confirmed = False
                 order_obj = payload.get("order") if isinstance(payload.get("order"), dict) else payload
                 yield {"type": "order_placed", "data": {"order": order_obj, **payload}}
 
-            yield {"type": "tool_result", "tool": tool_name, "summary": summary}
+            yield {
+                "type": "tool_result",
+                "tool": tool_name,
+                "summary": summary,
+                "label": format_tool_trace(tool_name, tool_args, summary),
+            }
             messages.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": json.dumps(payload)})
 
     if not final_text and session.pending_preview:
-        final_text = _format_preview_summary(session.pending_preview)
+        hv_pending = session.pending_high_value_confirmation_id == session.pending_confirmation_id
+        final_text = _format_preview_summary(session.pending_preview, high_value_pending=hv_pending)
     elif not final_text:
         final_text = "Done."
 
@@ -318,8 +416,20 @@ def _fallback_turn(
     effective_user = {**user, "diet": diet}
 
     if session.pending_confirmation_id and _CONFIRM_RE.match(msg):
-        args = {"confirmation_id": session.pending_confirmation_id}
-        events.append({"type": "tool_call", "tool": "place_order", "args": args})
+        allowed, block_reason, args = _resolve_place_order_args(
+            {"confirmation_id": session.pending_confirmation_id},
+            session,
+            user_confirmed=True,
+        )
+        if not allowed:
+            events.append({
+                "type": "token",
+                "text": block_reason or "Please confirm a second time to place this high-value order.",
+            })
+            events.append({"type": "done"})
+            return events
+
+        events.append({"type": "tool_call", "tool": "place_order", "args": args, "label": format_tool_trace("place_order", args)})
         res = _parse_tool_payload(_call_tool("place_order", args, effective_user))
         if res.get("error") or res.get("blocked"):
             events.append({"type": "error", "text": res.get("message") or res.get("error") or "Order blocked."})
@@ -327,11 +437,32 @@ def _fallback_turn(
             return events
         session.pending_confirmation_id = None
         session.pending_preview = None
+        session.pending_high_value_confirmation_id = None
         events.append({"type": "order_placed", "data": res})
         order = res.get("order") or res
         events.append({"type": "token", "text": f"Order **#{order.get('id')}** is **PLACED** for **₹{order.get('total_amount')}**."})
         events.append({"type": "done"})
         return events
+
+    if _USUAL_RE.search(msg):
+        rest_match = re.search(r"\bfrom\s+([a-zA-Z0-9'’\s]{2,30})", msg)
+        rest_query = rest_match.group(1).strip() if rest_match else None
+        events.append({"type": "tool_call", "tool": "get_usual_order", "args": {"restaurant_query": rest_query}, "label": format_tool_trace("get_usual_order", {"restaurant_query": rest_query})})
+        usual = _fetch_usual_order(int(user["id"]), rest_query)
+        events.append({"type": "tool_result", "tool": "get_usual_order", "summary": usual.get("restaurant_name") or "none", "label": format_tool_trace("get_usual_order", {"restaurant_query": rest_query}, usual.get("restaurant_name") or "none")})
+        if usual.get("found") and usual.get("items"):
+            _clear_cart_db(int(user["id"]))
+            for it in usual["items"]:
+                _call_tool("add_to_cart", {"dish_id": it["dish_id"], "quantity": int(it.get("total_qty") or 1)}, effective_user)
+            preview = _parse_tool_payload(_call_tool("preview_order", {}, effective_user))
+            if not preview.get("error"):
+                session.pending_confirmation_id = preview.get("confirmation_id")
+                session.pending_preview = preview
+                session.pending_high_value_confirmation_id = None
+                events.append({"type": "cart_update", "data": preview})
+                events.append({"type": "token", "text": f"Found your usual from **{usual['restaurant_name']}**.\n" + _format_preview_summary(preview)})
+                events.append({"type": "done"})
+                return events
 
     qty_match = re.search(r"\bmake\s+it\s+(\d+|one|two|three|four|five)\b", msg, re.I)
     if qty_match:
@@ -347,6 +478,7 @@ def _fallback_turn(
             preview = _parse_tool_payload(_call_tool("preview_order", {}, effective_user))
             session.pending_confirmation_id = preview.get("confirmation_id")
             session.pending_preview = preview
+            session.pending_high_value_confirmation_id = None
             events.append({"type": "cart_update", "data": preview})
             events.append({"type": "token", "text": _format_preview_summary(preview)})
             events.append({"type": "done"})
@@ -354,9 +486,9 @@ def _fallback_turn(
 
     wanted_tokens, excluded_phrases = _extract_dish_intents(msg)
     search_args = {"city": city, "open_only": True}
-    events.append({"type": "tool_call", "tool": "search_restaurants", "args": search_args})
+    events.append({"type": "tool_call", "tool": "search_restaurants", "args": search_args, "label": format_tool_trace("search_restaurants", search_args)})
     restaurants = (_parse_tool_payload(_call_tool("search_restaurants", search_args, effective_user)).get("restaurants") or [])[:5]
-    events.append({"type": "tool_result", "tool": "search_restaurants", "summary": f"{len(restaurants)} restaurants"})
+    events.append({"type": "tool_result", "tool": "search_restaurants", "summary": f"{len(restaurants)} restaurants", "label": format_tool_trace("search_restaurants", search_args, f"{len(restaurants)} restaurants")})
 
     best_dish = None
     best_score = None
@@ -365,13 +497,13 @@ def _fallback_turn(
         if not rid:
             continue
         menu_args = {"restaurant_id": rid}
-        events.append({"type": "tool_call", "tool": "get_menu", "args": menu_args})
+        events.append({"type": "tool_call", "tool": "get_menu", "args": menu_args, "label": format_tool_trace("get_menu", menu_args)})
         try:
             dishes = _parse_tool_payload(_call_tool("get_menu", menu_args, effective_user)).get("dishes") or []
         except Exception:
-            events.append({"type": "tool_result", "tool": "get_menu", "summary": f"{rid} · err"})
+            events.append({"type": "tool_result", "tool": "get_menu", "summary": f"{rid} · err", "label": format_tool_trace("get_menu", menu_args, f"{rid} · err")})
             continue
-        events.append({"type": "tool_result", "tool": "get_menu", "summary": f"{rid} · {len(dishes)} dishes"})
+        events.append({"type": "tool_result", "tool": "get_menu", "summary": f"{rid} · {len(dishes)} dishes", "label": format_tool_trace("get_menu", menu_args, f"{rid} · {len(dishes)} dishes")})
         for d in dishes:
             name_low = str(d.get("name") or "").lower()
             if any(ex in name_low for ex in excluded_phrases):
@@ -402,6 +534,7 @@ def _fallback_turn(
     preview = _parse_tool_payload(_call_tool("preview_order", {}, effective_user))
     session.pending_confirmation_id = preview.get("confirmation_id")
     session.pending_preview = preview
+    session.pending_high_value_confirmation_id = None
     events.append({"type": "cart_update", "data": preview})
     events.append({"type": "token", "text": _format_preview_summary(preview)})
     events.append({"type": "done"})
@@ -424,9 +557,20 @@ def run_genie_turn(
         if parsed_constraints.get(k) is not None:
             setattr(session, k, parsed_constraints[k])
 
+    hinglish_active = bool(parsed_constraints.get("hinglish") or is_hinglish_order(msg))
+    cleaned_dish_query = extract_hinglish_dish_query(msg)
+    if hinglish_active:
+        setattr(session, "hinglish", True)
+        setattr(session, "cleaned_dish_query", cleaned_dish_query)
+        yield {
+            "type": "status",
+            "text": f"Hinglish detected · searching '{cleaned_dish_query}'...",
+        }
+
     if session.pending_confirmation_id and _REJECT_RE.match(msg):
         session.pending_confirmation_id = None
         session.pending_preview = None
+        session.pending_high_value_confirmation_id = None
         yield {"type": "token", "text": "Cancelled the pending preview. Your cart is still intact."}
         yield {"type": "done"}
         return
@@ -499,25 +643,29 @@ def run_genie_turn(
                     t_name = fc.name
                     t_args = dict(fc.args or {})
                     if t_name == "place_order":
-                        if not user_confirmed or not session.pending_confirmation_id:
-                            resp_parts.append(types.Part.from_function_response(name=t_name, response={"blocked": True, "error": "Confirmation required."}))
+                        allowed, block_reason, t_args = _resolve_place_order_args(t_args, session, user_confirmed)
+                        if not allowed:
+                            if session.pending_preview and session.pending_high_value_confirmation_id == session.pending_confirmation_id:
+                                final_text = _format_preview_summary(session.pending_preview, high_value_pending=True)
+                            resp_parts.append(types.Part.from_function_response(name=t_name, response={"blocked": True, "error": block_reason}))
                             continue
-                        t_args["confirmation_id"] = session.pending_confirmation_id
-                    yield {"type": "tool_call", "tool": t_name, "args": t_args}
+                    yield {"type": "tool_call", "tool": t_name, "args": t_args, "label": format_tool_trace(t_name, t_args)}
                     payload = _parse_tool_payload(_call_tool(t_name, t_args, user))
                     if t_name == "view_cart" and not payload.get("error"):
                         yield {"type": "cart_update", "data": payload}
                     elif t_name == "preview_order" and not payload.get("error"):
                         session.pending_confirmation_id = payload.get("confirmation_id")
                         session.pending_preview = payload
+                        session.pending_high_value_confirmation_id = None
                         yield {"type": "cart_update", "data": payload}
                     elif t_name == "place_order" and not payload.get("error") and not payload.get("blocked"):
                         session.pending_confirmation_id = None
                         session.pending_preview = None
+                        session.pending_high_value_confirmation_id = None
                         user_confirmed = False
                         order_obj = payload.get("order") if isinstance(payload.get("order"), dict) else payload
                         yield {"type": "order_placed", "data": {"order": order_obj, **payload}}
-                    yield {"type": "tool_result", "tool": t_name, "summary": "ok"}
+                    yield {"type": "tool_result", "tool": t_name, "summary": "ok", "label": format_tool_trace(t_name, t_args, "ok")}
                     resp_parts.append(types.Part.from_function_response(name=t_name, response=payload))
                 turn_contents.append(types.Content(role="user", parts=resp_parts))
             session.history = turn_contents[-12:]
@@ -527,6 +675,37 @@ def run_genie_turn(
         except Exception as exc:
             print("GENIE_ERR:", repr(exc), flush=True)
             yield {"type": "status", "text": "Gemini unavailable; using local fallback..."}
+
+    if hinglish_active:
+        try:
+            yield {
+                "type": "tool_call",
+                "tool": "hinglish_order",
+                "args": {"query": cleaned_dish_query, "city": session.city},
+                "label": f"Hinglish match · {cleaned_dish_query}",
+            }
+            hg_result = handle_hinglish_order(
+                message=msg,
+                user=user,
+                city=session.city,
+                diet=session.diet,
+                budget=session.budget,
+            )
+            yield {
+                "type": "tool_result",
+                "tool": "hinglish_order",
+                "summary": "matched" if hg_result.get("matched") else "no_match",
+                "label": f"Hinglish match · {hg_result.get('query', cleaned_dish_query)}",
+            }
+            if hg_result.get("matched"):
+                cart_payload = _parse_tool_payload(_call_tool("view_cart", {}, user))
+                if isinstance(cart_payload, dict) and not cart_payload.get("error"):
+                    yield {"type": "cart_update", "data": cart_payload}
+            yield {"type": "token", "text": hg_result["reply"]}
+            yield {"type": "done"}
+            return
+        except Exception as hg_exc:
+            print("HINGLISH_ERR:", repr(hg_exc), flush=True)
 
     try:
         for evt in _fallback_turn(msg, user, session, parsed_constraints):

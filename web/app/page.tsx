@@ -40,6 +40,7 @@ type CartData = {
   restaurant_name?: string;
   restaurant_id?: string;
   expires_at?: string;
+  requires_high_value_confirmation?: boolean;
   [key: string]: unknown;
 };
 
@@ -67,6 +68,15 @@ type ChatMessage = {
   role: "user" | "assistant";
   text: string;
   tools: string[];
+};
+
+type GroupOrderItem = {
+  id: number;
+  member_name: string;
+  dish_id: string;
+  dish_name?: string;
+  price?: number;
+  quantity: number;
 };
 
 const ORDER_STEPS = [
@@ -132,9 +142,8 @@ export default function HomePage() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const chatAbortRef = useRef<AbortController | null>(null);
-  const conversationIdRef = useRef<string>(
-    `conv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  );
+  const orderStreamAbortRef = useRef<AbortController | null>(null);
+  const conversationIdRef = useRef<string>("");
   const [loading, setLoading] = useState<string | null>(null);
   const [showCartJson, setShowCartJson] = useState(false);
   const [showOrderJson, setShowOrderJson] = useState(false);
@@ -142,6 +151,16 @@ export default function HomePage() {
   const [allergensInput, setAllergensInput] = useState("peanut");
   const [budget, setBudget] = useState(500);
   const [logs, setLogs] = useState<ToolLog[]>([]);
+
+  // Bonus: Voice out toggle, time/weather suggestions, group orders
+  const [voiceOutEnabled, setVoiceOutEnabled] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [groupCode, setGroupCode] = useState("");
+  const [groupItems, setGroupItems] = useState<GroupOrderItem[]>([]);
+  const [groupMemberName, setGroupMemberName] = useState("Friend");
+  const [groupDishName, setGroupDishName] = useState("");
 
   // Added M1 Auth & Profile state without altering existing state above
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -182,6 +201,125 @@ export default function HomePage() {
     setIsStreaming(false);
   }
 
+  function speakText(text: string) {
+    if (!voiceOutEnabled || typeof window === "undefined") return;
+    if (!("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text.replace(/[*_`#]/g, ""));
+    utter.lang = "en-IN";
+    window.speechSynthesis.speak(utter);
+  }
+
+  function startVoiceInput() {
+    if (typeof window === "undefined") return;
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult:
+          | ((e: {
+              results?: ArrayLike<ArrayLike<{ transcript?: string }>>;
+            }) => void)
+          | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult:
+          | ((e: {
+              results?: ArrayLike<ArrayLike<{ transcript?: string }>>;
+            }) => void)
+          | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      };
+    };
+    const Rec = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!Rec) {
+      setStatus("Voice input is not supported in this browser.", "error");
+      return;
+    }
+    const rec = new Rec();
+    rec.lang = "en-IN";
+    rec.interimResults = false;
+    setIsListening(true);
+    rec.onresult = (e) => {
+      const transcript = e.results?.[0]?.[0]?.transcript || "";
+      if (transcript) {
+        setPromptInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+      }
+    };
+    rec.onerror = () => setIsListening(false);
+    rec.onend = () => setIsListening(false);
+    rec.start();
+  }
+
+  // G3: Live order tracking via SSE
+  function attachOrderStream(
+    orderId: string | number,
+    activeToken: string,
+    assistantMsgId: string
+  ) {
+    orderStreamAbortRef.current?.abort();
+    const controller = new AbortController();
+    orderStreamAbortRef.current = controller;
+
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/orders/${orderId}/stream`, {
+          headers: { Authorization: `Bearer ${activeToken}` },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) return;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+          for (const frame of frames) {
+            const line = frame.split("\n").find((l) => l.startsWith("data: "));
+            if (!line) continue;
+            let evt: Record<string, unknown>;
+            try {
+              evt = JSON.parse(line.slice(6));
+            } catch {
+              continue;
+            }
+            if (
+              evt.type === "order_status" &&
+              evt.order &&
+              typeof evt.order === "object"
+            ) {
+              const nextOrder = evt.order as OrderData["order"];
+              const nextStatus = String(nextOrder?.status || "PLACED");
+              setOrderData((prev) => ({ ...(prev || {}), order: nextOrder }));
+              setChatMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        text: `${m.text}\nLive update: Order #${orderId} is now **${nextStatus.replaceAll("_", " ")}**.`,
+                      }
+                    : m
+                )
+              );
+            }
+          }
+        }
+      } catch {
+        // Ignore abort or transient stream errors
+      }
+    })();
+  }
+
   function deriveCityFromAddress(address: string, fallback: string) {
     const addr = address.toLowerCase();
     const knownCities: Record<string, string> = {
@@ -214,7 +352,6 @@ export default function HomePage() {
     return true;
   }
 
-  // Added M1 Auth & Profile helpers
   function applyProfileToUi(profile: {
     name?: string;
     email?: string;
@@ -258,6 +395,21 @@ export default function HomePage() {
       applyProfileToUi(profile);
     } catch {
       // Ignore transient hydration errors
+    }
+  }
+
+  async function fetchSuggestions(activeCity: string) {
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/suggestions?city=${encodeURIComponent(activeCity)}`
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.suggestions)) {
+        setSuggestions(data.suggestions);
+      }
+    } catch {
+      // Ignore
     }
   }
 
@@ -379,6 +531,7 @@ export default function HomePage() {
   }
 
   function handleLogout() {
+    orderStreamAbortRef.current?.abort();
     if (typeof window !== "undefined") {
       window.localStorage.removeItem("twiggy_token");
     }
@@ -391,13 +544,23 @@ export default function HomePage() {
   }
 
   useEffect(() => {
+    if (!conversationIdRef.current) {
+      conversationIdRef.current = `conv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
     if (typeof window === "undefined") return;
     const saved = window.localStorage.getItem("twiggy_token");
     if (saved) {
       setToken(saved);
       fetchProfile(saved);
     }
+    return () => {
+      orderStreamAbortRef.current?.abort();
+    };
   }, []);
+
+  useEffect(() => {
+    fetchSuggestions(city);
+  }, [city]);
 
   async function handleClearCart() {
     if (!requireAuth("clear your cart")) return;
@@ -417,10 +580,95 @@ export default function HomePage() {
     pushLog("DELETE /api/cart", true, "cleared");
   }
 
+  // Bonus: Group orders
+  async function handleCreateGroupOrder() {
+    if (!requireAuth("create a group order")) return;
+    const q = selectedRestaurant?.id
+      ? `?restaurant_id=${encodeURIComponent(selectedRestaurant.id)}`
+      : "";
+    const res = await fetch(`${API_BASE}/api/group-orders${q}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      setStatus("Could not create group order.", "error");
+      return;
+    }
+    const data = await res.json();
+    setGroupCode(data.code || "");
+    setGroupDishName("");
+    setGroupItems([]);
+    setGroupModalOpen(true);
+    setStatus(`Group link ready: /group/${data.code}`, "ok");
+  }
+
+  async function refreshGroupOrder(code: string) {
+    if (!code) return;
+    const res = await fetch(
+      `${API_BASE}/api/group-orders/${encodeURIComponent(code)}`
+    );
+    if (!res.ok) return;
+    const data = await res.json();
+    setGroupItems(Array.isArray(data.items) ? data.items : []);
+  }
+
+  async function handleAddGroupItem(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmedName = groupDishName.trim();
+    if (!groupCode || !trimmedName) return;
+
+    const matchedDish = dishes.find(
+      (d) => d.name.toLowerCase() === trimmedName.toLowerCase()
+    );
+
+    const res = await fetch(
+      `${API_BASE}/api/group-orders/${encodeURIComponent(groupCode)}/items`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          member_name: groupMemberName.trim() || "Friend",
+          dish_id: matchedDish?.id,
+          dish_name: trimmedName,
+          quantity: 1,
+        }),
+      }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      setStatus(err.detail || "Could not add dish to group order.", "error");
+      return;
+    }
+    setGroupDishName("");
+    await refreshGroupOrder(groupCode);
+  }
+
+  async function handleMergeGroupToCart() {
+    if (!requireAuth("merge group order") || !groupCode) return;
+    const res = await fetch(
+      `${API_BASE}/api/group-orders/${encodeURIComponent(groupCode)}/merge-to-cart`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+    if (!res.ok) {
+      setStatus("Group cart merge failed.", "error");
+      return;
+    }
+    setGroupModalOpen(false);
+    setStatus("Group items merged into your cart. Preview to confirm.", "ok");
+    await handlePreview();
+  }
+
   async function handleStreamChat() {
     if (!requireAuth("use Genie chat")) return;
     const prompt = promptInput.trim();
     if (!prompt || isStreaming) return;
+
+    const conversationId =
+      conversationIdRef.current ||
+      (conversationIdRef.current = `conv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
 
     const userMsgId = `u-${Date.now()}`;
     const assistantMsgId = `a-${Date.now() + 1}`;
@@ -438,6 +686,7 @@ export default function HomePage() {
 
     let placedOrderInTurn = false;
     let sawErrorInTurn = false;
+    let finalAssistantText = "";
 
     try {
       const res = await fetch(`${API_BASE}/api/chat`, {
@@ -449,8 +698,8 @@ export default function HomePage() {
         signal: controller.signal,
         body: JSON.stringify({
           message: prompt,
-          conversation_id: conversationIdRef.current,
-          session_id: conversationIdRef.current,
+          conversation_id: conversationId,
+          session_id: conversationId,
           city,
           diet,
           allergens: allergensList,
@@ -489,17 +738,23 @@ export default function HomePage() {
             setStatus(evt.text);
           } else if (kind === "tool_call" && typeof evt.tool === "string") {
             const toolName = evt.tool;
-            setStatus(`Running ${toolName}...`);
+            const label =
+              typeof evt.label === "string" && evt.label ? evt.label : toolName;
+            setStatus(`Running ${label}...`);
             setChatMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantMsgId
-                  ? { ...m, tools: [...m.tools, `→ ${toolName}`] }
+                  ? { ...m, tools: [...m.tools, `→ ${label}`] }
                   : m
               )
             );
           } else if (kind === "tool_result" && typeof evt.tool === "string") {
             const toolName = evt.tool;
             const summary = String(evt.summary || "ok");
+            const label =
+              typeof evt.label === "string" && evt.label
+                ? evt.label
+                : `${toolName} (${summary})`;
             pushLog(toolName, true, summary);
             if (
               toolName === "place_order" &&
@@ -512,7 +767,7 @@ export default function HomePage() {
             setChatMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantMsgId
-                  ? { ...m, tools: [...m.tools, `✓ ${toolName} (${summary})`] }
+                  ? { ...m, tools: [...m.tools, `✓ ${label}`] }
                   : m
               )
             );
@@ -551,6 +806,9 @@ export default function HomePage() {
             const oid = nestedOrder?.id ?? "";
             setStatus(oid ? `Order #${oid} placed!` : "Order placed!", "ok");
             pushLog("order_placed", true, oid ? `order #${oid}` : "placed");
+            if (oid) {
+              attachOrderStream(oid, token, assistantMsgId);
+            }
           } else if (kind === "error") {
             const errText =
               typeof evt.text === "string" && evt.text.trim()
@@ -568,12 +826,16 @@ export default function HomePage() {
             );
           } else if (kind === "token" && typeof evt.text === "string") {
             const chunk = evt.text;
+            finalAssistantText += chunk;
             setChatMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantMsgId ? { ...m, text: m.text + chunk } : m
               )
             );
           } else if (kind === "done") {
+            if (finalAssistantText) {
+              speakText(finalAssistantText);
+            }
             if (!placedOrderInTurn && !sawErrorInTurn) {
               setStatus(
                 "Preview ready · review cart & click Place Order.",
@@ -782,14 +1044,25 @@ export default function HomePage() {
     setLoading("place");
     setStatus("Placing your order...");
     try {
+      const subtotal = Number(cartData?.total_amount || 0);
+      const confirmHigh =
+        subtotal > 2000 || Boolean(cartData?.requires_high_value_confirmation);
       const data = (await callMcp("place_order", {
         confirmation_id: confirmationId,
+        confirm_high_value: confirmHigh,
       })) as OrderData;
       setOrderData(data);
       setCartData(null);
       setConfirmationId("");
-      setStatus(`Order #${data.order?.id ?? ""} confirmed!`, "ok");
-      pushLog("place_order", true, `order #${data.order?.id ?? "?"}`);
+      const oid = data.order?.id ?? "";
+      setStatus(`Order #${oid} confirmed!`, "ok");
+      pushLog("place_order", true, `order #${oid || "?"}`);
+      if (oid) {
+        const lastAssistantId =
+          [...chatMessages].reverse().find((m) => m.role === "assistant")?.id ||
+          `order-${oid}`;
+        attachOrderStream(oid, token, lastAssistantId);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Order failed.";
       setStatus(msg, "error");
@@ -811,7 +1084,6 @@ export default function HomePage() {
 
   return (
     <div className="relative min-h-screen overflow-x-hidden bg-[#070b14] text-white selection:bg-cyan-300/30">
-      {/* Spatial Ambient Canvas */}
       <div className="pointer-events-none fixed inset-0 -z-10 overflow-hidden">
         <div className="absolute -top-32 -left-24 h-[520px] w-[520px] rounded-full bg-gradient-to-br from-cyan-400/30 via-blue-500/20 to-transparent blur-[110px]" />
         <div className="absolute top-1/4 -right-32 h-[540px] w-[540px] rounded-full bg-gradient-to-bl from-fuchsia-400/25 via-indigo-500/20 to-transparent blur-[120px]" />
@@ -819,7 +1091,6 @@ export default function HomePage() {
         <div className="absolute inset-0 bg-[radial-gradient(rgba(255,255,255,0.06)_1px,transparent_1px)] [background-size:28px_28px] opacity-30" />
       </div>
 
-      {/* Floating Spatial Navigation Pill */}
       <div className="sticky top-4 z-30 mx-auto max-w-7xl px-4 sm:px-6">
         <header className="flex flex-wrap items-center justify-between gap-4 rounded-full border border-white/20 bg-white/[0.09] px-5 py-3 shadow-[0_16px_40px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.32)] backdrop-blur-2xl">
           <div className="flex items-center gap-3">
@@ -834,7 +1105,6 @@ export default function HomePage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            {/* Added M1 Auth & Profile buttons */}
             <button
               type="button"
               onClick={() => {
@@ -848,22 +1118,29 @@ export default function HomePage() {
                 : "Sign In / Sign Up"}
             </button>
             {token && (
-              <button
-                type="button"
-                onClick={() => setProfileOpen(true)}
-                className="rounded-full border border-cyan-200/35 bg-cyan-300/10 px-3 py-1.5 font-medium text-cyan-100 transition hover:bg-cyan-300/20"
-              >
-                Profile
-              </button>
-            )}
-            {token && (
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="rounded-full border border-white/15 bg-white/[0.05] px-3 py-1.5 text-white/75 transition hover:bg-white/10 hover:text-white"
-              >
-                Sign out
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setProfileOpen(true)}
+                  className="rounded-full border border-cyan-200/35 bg-cyan-300/10 px-3 py-1.5 font-medium text-cyan-100 transition hover:bg-cyan-300/20"
+                >
+                  Profile
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateGroupOrder}
+                  className="rounded-full border border-fuchsia-200/35 bg-fuchsia-300/10 px-3 py-1.5 font-medium text-fuchsia-100 transition hover:bg-fuchsia-300/20"
+                >
+                  Group Order
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="rounded-full border border-white/15 bg-white/[0.05] px-3 py-1.5 text-white/75 transition hover:bg-white/10 hover:text-white"
+                >
+                  Sign out
+                </button>
+              </>
             )}
             <span className="flex items-center gap-1.5 rounded-full border border-white/20 bg-white/[0.07] px-3 py-1.5 text-white/85 backdrop-blur-md">
               <span
@@ -899,7 +1176,6 @@ export default function HomePage() {
       </div>
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6">
-        {/* Liquid Glass Command Dock */}
         <section className={`${glassCard} p-5 sm:p-6`}>
           <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
             <div className="flex flex-wrap items-center gap-3">
@@ -1035,22 +1311,57 @@ export default function HomePage() {
                 Genie Streaming Chat
               </h2>
               <p className="text-xs text-white/55">
-                Streams tool calls &amp; stops at preview — never auto-places
-                orders.
+                Streams tool calls, usual memory &amp; live order updates —
+                stops at preview unless confirmed.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                setPromptInput(
-                  "Order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I'm vegetarian"
-                )
-              }
-              className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] text-cyan-200 transition hover:bg-white/[0.12]"
-            >
-              Fill rubric prompt
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setVoiceOutEnabled((v) => !v)}
+                className={`rounded-full border px-3 py-1 text-[11px] transition ${
+                  voiceOutEnabled
+                    ? "border-emerald-300/40 bg-emerald-300/15 text-emerald-100"
+                    : "border-white/15 bg-white/[0.06] text-white/70"
+                }`}
+              >
+                {voiceOutEnabled ? "Voice Out: ON" : "Voice Out: OFF"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPromptInput("Reorder my usual")}
+                className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] text-amber-200 transition hover:bg-white/[0.12]"
+              >
+                My usual
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setPromptInput(
+                    "Order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I'm vegetarian"
+                  )
+                }
+                className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] text-cyan-200 transition hover:bg-white/[0.12]"
+              >
+                Fill rubric prompt
+              </button>
+            </div>
           </div>
+
+          {suggestions.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {suggestions.map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  onClick={() => setPromptInput(chip)}
+                  className="rounded-full border border-white/15 bg-black/25 px-3 py-1 text-[11px] text-white/75 transition hover:border-cyan-200/40 hover:text-cyan-100"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+          )}
 
           <div className="mt-3 flex gap-2.5">
             <input
@@ -1060,8 +1371,19 @@ export default function HomePage() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") handleStreamChat();
               }}
-              placeholder="Ask Genie what to order..."
+              placeholder="Ask Genie in English or Hinglish..."
             />
+            <button
+              type="button"
+              onClick={startVoiceInput}
+              className={`rounded-2xl border px-3.5 py-2.5 text-xs font-semibold transition ${
+                isListening
+                  ? "border-rose-300/50 bg-rose-400/25 text-rose-100"
+                  : "border-white/20 bg-white/10 text-white hover:bg-white/20"
+              }`}
+            >
+              {isListening ? "Listening..." : "Mic"}
+            </button>
             {isStreaming ? (
               <button
                 type="button"
@@ -1113,9 +1435,7 @@ export default function HomePage() {
           )}
         </section>
 
-        {/* Spatial 3-Column Floating Planes */}
         <div className="grid gap-6 lg:grid-cols-12">
-          {/* Plane 1: Restaurants */}
           <section className={`${glassCard} flex flex-col p-5 lg:col-span-4`}>
             <div className="mb-4 flex items-center justify-between px-1">
               <h2 className="text-sm font-semibold tracking-wide text-white/95">
@@ -1132,7 +1452,7 @@ export default function HomePage() {
                   No restaurants loaded
                 </p>
                 <p className="mt-1.5 text-xs leading-relaxed text-white/50">
-                  Generate a token and tap{" "}
+                  Sign in and tap{" "}
                   <span className="text-cyan-200">Explore Restaurants</span>.
                 </p>
               </div>
@@ -1188,7 +1508,6 @@ export default function HomePage() {
             )}
           </section>
 
-          {/* Plane 2: Menu */}
           <section className={`${glassCard} flex flex-col p-5 lg:col-span-4`}>
             <div className="mb-4 flex items-center justify-between px-1">
               <h2 className="truncate text-sm font-semibold tracking-wide text-white/95">
@@ -1258,9 +1577,7 @@ export default function HomePage() {
             )}
           </section>
 
-          {/* Plane 3: Cart, Tracker & Trace */}
           <aside className="space-y-5 lg:col-span-4">
-            {/* Cart Glass Card */}
             <div className={`${glassCard} p-5`}>
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold tracking-wide text-white/95">
@@ -1322,6 +1639,13 @@ export default function HomePage() {
                     </span>
                   </div>
 
+                  {Number(cartData.total_amount || 0) > 2000 && (
+                    <div className="rounded-2xl border border-amber-300/35 bg-amber-300/10 p-3 text-xs text-amber-100">
+                      High-value order (&gt; ₹2,000): second confirmation
+                      enforced.
+                    </div>
+                  )}
+
                   {confirmationId && (
                     <div className="rounded-2xl border border-emerald-300/35 bg-emerald-300/10 p-3 text-xs backdrop-blur-md">
                       <p className="font-semibold text-emerald-100">
@@ -1359,7 +1683,6 @@ export default function HomePage() {
               )}
             </div>
 
-            {/* Order Tracker Glass Card */}
             <div className={`${glassCard} p-5`}>
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold tracking-wide text-white/95">
@@ -1425,7 +1748,6 @@ export default function HomePage() {
               )}
             </div>
 
-            {/* Live MCP Trace Glass Card */}
             <div className={`${glassCard} p-5`}>
               <h2 className="text-sm font-semibold tracking-wide text-white/95">
                 Recent MCP Calls
@@ -1463,7 +1785,81 @@ export default function HomePage() {
         </div>
       </main>
 
-      {/* Added M1 Auth Modal */}
+      {groupModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-md">
+          <div className={`${glassCard} w-full max-w-lg space-y-4 p-6`}>
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">
+                Group Order ·{" "}
+                <span className="font-mono text-cyan-200">{groupCode}</span>
+              </h2>
+              <button
+                type="button"
+                onClick={() => setGroupModalOpen(false)}
+                className="text-xs text-white/60 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <p className="text-xs text-white/65">
+              Share code{" "}
+              <span className="font-mono text-white">{groupCode}</span> (path{" "}
+              <span className="font-mono text-cyan-200">/group/{groupCode}</span>
+              ) so friends can add dishes by name, then merge into your cart.
+            </p>
+            <form onSubmit={handleAddGroupItem} className="flex gap-2">
+              <input
+                value={groupMemberName}
+                onChange={(e) => setGroupMemberName(e.target.value)}
+                placeholder="Name"
+                className="w-28 rounded-2xl border border-white/20 bg-black/30 px-3 py-2 text-xs text-white outline-none"
+              />
+              <input
+                list="group-dish-options"
+                value={groupDishName}
+                onChange={(e) => setGroupDishName(e.target.value)}
+                placeholder="Dish name (e.g. Masala Dosa)"
+                className="flex-1 rounded-2xl border border-white/20 bg-black/30 px-3 py-2 text-xs text-white outline-none"
+              />
+              <datalist id="group-dish-options">
+                {dishes.map((d) => (
+                  <option key={d.id} value={d.name} />
+                ))}
+              </datalist>
+              <button
+                type="submit"
+                className="rounded-2xl bg-cyan-300 px-3.5 py-2 text-xs font-semibold text-slate-950"
+              >
+                Add
+              </button>
+            </form>
+            <ul className="max-h-40 space-y-1.5 overflow-auto text-xs">
+              {groupItems.map((it) => (
+                <li
+                  key={it.id}
+                  className="flex items-center justify-between rounded-xl border border-white/10 bg-black/25 px-3 py-2"
+                >
+                  <span>
+                    <strong className="text-white">{it.member_name}</strong>:{" "}
+                    {it.dish_name || it.dish_id} ×{it.quantity}
+                  </span>
+                  <span className="text-white/60">
+                    ₹{(it.price || 0) * it.quantity}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <button
+              type="button"
+              onClick={handleMergeGroupToCart}
+              className="w-full rounded-2xl bg-emerald-300 py-2.5 text-sm font-semibold text-slate-950"
+            >
+              Merge Group Order into Cart
+            </button>
+          </div>
+        </div>
+      )}
+
       {authModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-md">
           <form
@@ -1573,7 +1969,6 @@ export default function HomePage() {
         </div>
       )}
 
-      {/* Added M1 Profile Modal */}
       {profileOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-md">
           <form
